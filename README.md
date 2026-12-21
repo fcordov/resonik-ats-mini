@@ -30,4 +30,4 @@ New: `PskReporter.h` (pure helpers: parsing, de-duplication, IPFIX builder), `Ps
 Persian/Arabic manuals and website pages are not updated. Callsign cannot yet be typed from Web Control (the On/Off/Live setting is there).
 
 ## Disclaimer
-As it should be clear from the file structure, this is a fork from the original work of EP3MHB with the Resonik firmware. Since I am a HAM operator, for me it was relevant to have my FT8 decodes uploaded, that's why with the aid of AI I added that feature to the Resonik firmware. 
+As it should be clear from the file structure, this is a fork from the original work of EP3MHB with the Resonik firmware (https://github.com/ep3mhb/resonik-ats-mini). Since I am a HAM operator, for me it was relevant to have my FT8 decodes uploaded, that's why with the aid of AI I added that feature to the Resonik firmware.
