@@ -1,0 +1,1237 @@
+diff --git a/ats-mini/CwAudio.cpp b/ats-mini/CwAudio.cpp
+index 60b59ae..b4ea38d 100644
+--- a/ats-mini/CwAudio.cpp
++++ b/ats-mini/CwAudio.cpp
+@@ -15,6 +15,7 @@
+ #include "Menu.h"
+ #include "Draw.h"
+ #include "CwAudio.h"
++#include "PskReporter.h"
+ #include <esp_heap_caps.h>
+ #include "CwDecoder.h"
+ #include "Ft8.h"
+@@ -519,7 +520,18 @@ bool cwAudioTick()
+   // Not while Web Control is open: then the page runs with Wi-Fi on, so it
+   // can be watched and used from the browser (R4 test). R5: nor while a
+   // program is on the TCP port
+-  if(page && wifiOn() && !wifiPaused && !netJobsBusy() && !wifiInUse())
++  // R10: PSK Reporter "Live": the FT8 page pauses decoding and asks for
++  // Wi-Fi for as long as a send takes, then it goes off again below
++  bool pskBreak = page && pskBreakActive();
++  static bool pskBreakInit = false;
++  if(pskBreak)
++  {
++    if(wifiPaused) { wifiPaused = false; netInit(wifiModeIdx); pskBreakInit = true; }
++    else if(!wifiOn() && !pskBreakInit) { netInit(wifiModeIdx); pskBreakInit = true; }
++  }
++  else pskBreakInit = false;
++
++  if(page && !pskBreak && wifiOn() && !wifiPaused && !netJobsBusy() && !wifiInUse())
+   {
+     netStop();
+     wifiPaused = true;
+diff --git a/ats-mini/Draw.cpp b/ats-mini/Draw.cpp
+index 270ebc0..3a0d648 100644
+--- a/ats-mini/Draw.cpp
++++ b/ats-mini/Draw.cpp
+@@ -13,6 +13,7 @@
+ #include "UpdateNotice.h"
+ #include "FreqPad.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ #include "OnAir.h"
+ #include "DigiPage.h"
+ #include "BandView.h"
+@@ -600,6 +601,14 @@ void drawScreen()
+     return;
+   }
+ 
++  // Callsign page (RESONIK R10)
++  if(currentCmd==CMD_CALLSIGN)
++  {
++    drawCallsign();
++    spr.pushSprite(0, 0);
++    return;
++  }
++
+   // Number pad (RESONIK R5)
+   if(currentCmd==CMD_FREQPAD)
+   {
+diff --git a/ats-mini/Ft8.cpp b/ats-mini/Ft8.cpp
+index a0d6665..0c68576 100644
+--- a/ats-mini/Ft8.cpp
++++ b/ats-mini/Ft8.cpp
+@@ -34,6 +34,7 @@
+ #include "Ft8Rx.h"
+ #include "Resonik.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ 
+ #include <sys/time.h>
+ #include <esp_heap_caps.h>
+@@ -55,6 +56,7 @@ static volatile bool running = false;     // The worker should process audio
+ static volatile uint32_t generation = 0;  // Bumped on every start and band change
+ static uint32_t cpuSaved = 0;
+ static int channel = 2;                   // 40 m until a band says otherwise
++static int collectChannel = 2;            // R10: the channel the slot being collected is heard on
+ static int wantChannel = -1;              // R5: channel asked for from Web Control
+ static volatile int wantKind = 0;         // Protocol of the channel (0 FT8, 1 FT4, 2 FT2); the worker switches
+ static volatile int wantRate = Ft8Rx::FS;  // R5: sample rate (Decoder Audio setting); the worker switches
+@@ -264,7 +266,7 @@ static void feed(uint32_t *pos, uint32_t end)
+   }
+ }
+ 
+-static void decodeSlot(uint32_t slot)
++static void decodeSlot(uint32_t slot, int ch, uint32_t gen)
+ {
+   static Ft8Rx::Msg found[LOG_MAX];
+   uint32_t t = millis();
+@@ -295,6 +297,17 @@ static void decodeSlot(uint32_t slot)
+ #endif
+   changes++;
+   xSemaphoreGive(lock);
++
++  // R10: PSK Reporter. Only slots cut by a real clock, and only if the band
++  // was not changed while this slot was being decoded; the time is when the
++  // transmissions began (the slot edge), the dial frequency that of the
++  // channel the slot was heard on
++  if(slotUsesClock && gen == generation && ft8ChannelKind(ch) < 2)
++  {
++    uint32_t t0 = (uint32_t)(((uint64_t)slot * (uint64_t)ft8.slotMs()) / 1000);
++    for(int i = 0 ; i < n ; i++)
++      pskAddDecode(found[i].text, found[i].snr, found[i].freq, ft8ChannelFreq(ch), ft8ChannelKind(ch), ch, t0);
++  }
+ }
+ 
+ static void work(void *)
+@@ -334,6 +347,7 @@ static void work(void *)
+       slot = now;
+       ft8.reset();
+       collecting = msInSlot < 500;
++      collectChannel = channel;
+       capEdge(now * slotMs, false);
+     }
+     else if(now != slot)
+@@ -344,12 +358,14 @@ static void work(void *)
+       if((int32_t)(edge - pos) < 0) edge = pos;
+       feed(&pos, edge);
+       bool decode = collecting;
++      int decChannel = collectChannel;        // R10
+       capEdge(now * slotMs, decode);
+       // Next slot starts at the edge
+       uint32_t heard = (uint32_t)slot;
+       slot = now;
+       collecting = true;
+-      if(decode) decodeSlot(heard);
++      collectChannel = channel;
++      if(decode) decodeSlot(heard, decChannel, gen);
+       ft8.reset();
+       // Audio of the new slot that came in while decoding
+       written = audioFt8Written();
+@@ -370,6 +386,8 @@ static void work(void *)
+ // input stays silent; that holds until the radio is switched off.
+ static bool ampNeeded = false;
+ static uint32_t openedAt = 0;
++static bool pskPause = false;               // R10: decoding paused while PSK Reporter spots are sent
++static uint32_t pskPauseAt = 0, pskPauseEnd = 0;
+ 
+ static void audioForFt8()
+ {
+@@ -426,7 +444,10 @@ static bool start()
+   emptySlots = 0;
+   haveDt = false;
+   netQuickTimeCheck();   // R6: fresh time before the page switches Wi-Fi off
++  pskNotice(slotUsesClock);   // R10: say if PSK Reporter will not get spots
+ 
++  pskPause = false;
++  pskBreak(false);
+   audioFt8Ring(ring, RING_SAMPLES, wantRate);
+   openedAt = millis();
+   generation++;
+@@ -440,6 +461,8 @@ static bool stopKeepHere = false;   // R6: closed because FM was chosen: stay th
+ static void stop()
+ {
+   running = false;
++  pskPause = false;
++  pskBreak(false);
+   audioFt8Ring(nullptr, 0);
+   if(cpuSaved && cpuSaved < 240) setCpuFrequencyMhz(cpuSaved);
+   cpuSaved = 0;
+@@ -644,6 +667,38 @@ bool ft8Tick()
+     return(true);
+   }
+ 
++  // R10: PSK Reporter "Live". Every ten minutes or so, decoding stops while
++  // Wi-Fi comes up (the sampler and Wi-Fi cannot run together), the spots
++  // are sent, Wi-Fi goes off again and decoding starts afresh. A few slots
++  // are lost each time.
++  if(!pskPause && pskLiveWanted(slotUsesClock))
++  {
++    pskPause = true;
++    pskPauseAt = millis();
++    running = false;
++    pskBreak(true);
++    return(true);
++  }
++  if(pskPause)
++  {
++    uint32_t el = millis() - pskPauseAt;
++    if(pskBreakActive())
++    {
++      // Wi-Fi is coming up, the send runs, Wi-Fi goes off (CwAudio.cpp)
++      if(el > 60000 && !pskBreakDone()) pskBreakFailed();        // No network: later
++      if(pskBreakDone() || el > 60000) { pskBreak(false); pskPauseEnd = millis(); }
++      return(true);
++    }
++    // Over; the sampler runs again once Wi-Fi is off
++    if(!audioSampling() && millis() - pskPauseEnd < 30000) return(true);
++    pskPause = false;
++    openedAt = millis();                  // The level check below starts afresh
++    generation++;
++    running = true;
++    xTaskNotifyGive(worker);
++    return(true);
++  }
++
+   // R6: band hopping
+   if(hopTick()) return(true);
+ 
+@@ -661,7 +716,7 @@ bool ft8Tick()
+   }
+ 
+   // Silent input with the amplifier off: this board taps after it
+-  if(!ampNeeded && PIN_AMP_EN >= 0 && millis() - openedAt > 1500 && audioInputLevel() < 2)
++  if(!ampNeeded && !pskPause && PIN_AMP_EN >= 0 && millis() - openedAt > 1500 && audioInputLevel() < 2)
+   {
+     ampNeeded = true;
+     audioForFt8();
+@@ -860,6 +915,13 @@ void drawFt8Page()
+   // "Spk" when the speaker had to stay on for the input to get audio
+   if(decoded >= 0) snprintf(buf, sizeof(buf), "In %u%s  Last %d", audioInputLevel(), ampNeeded ? " Spk" : "", decoded);
+   else snprintf(buf, sizeof(buf), "In %u%s", audioInputLevel(), ampNeeded ? " Spk" : "");
++  // R10: spots waiting for PSK Reporter
++  if(pskPause) snprintf(buf, sizeof(buf), "PSK Reporter: sending...");
++  else if(pskReady() && slotUsesClock)
++  {
++    if(pskPending() || !pskSentTotal()) snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " PSK %d", pskPending());
++    else snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), " PSK sent %u", (unsigned)pskSentTotal());
++  }
+ #ifdef RESONIK_DIAG
+   // Test builds: measured sample rate and lost-timing count
+   snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "  %lu Hz r%lu", (unsigned long)rateNow, (unsigned long)audioTimingRestarts());
+diff --git a/ats-mini/Makefile b/ats-mini/Makefile
+index 15bab01..23e5052 100644
+--- a/ats-mini/Makefile
++++ b/ats-mini/Makefile
+@@ -21,7 +21,7 @@ OPTIONS = \
+ HEADERS = \
+ 	Parser.h ParserTypes.h ParserUtils.h ParserAdhoc.h ParserKenwood.h ParserFmDx.h \
+ 	Common.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
+-	Utils.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
++	Utils.h PskReporter.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
+ 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
+ 	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h Ota.h Web.h \
+ 	$(wildcard Page*.h)
+@@ -30,7 +30,7 @@ SRC = \
+ 	Parser.cpp ParserAdhoc.cpp ParserKenwood.cpp ParserFmDx.cpp \
+ 	$(INO) Utils.cpp Rotary.cpp Button.cpp Draw.cpp Menu.cpp Memories.cpp \
+ 	Station.cpp Battery.cpp Storage.cpp Themes.cpp Remote.cpp RemoteAdhoc.cpp RemoteKenwood.cpp RemoteFmDx.cpp Screenshot.cpp UsbMode.cpp \
+-	Network.cpp Web.cpp Patches.cpp Ota.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
++	Network.cpp PskReporter.cpp Web.cpp Patches.cpp Ota.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
+ 	BlePeripheral.cpp BleUartPeripheral.cpp \
+ 	BleCentral.cpp BleHidCentral.cpp \
+ 	Layout-Default.cpp Layout-SMeter.cpp
+diff --git a/ats-mini/Menu.cpp b/ats-mini/Menu.cpp
+index a3cfac1..672c321 100644
+--- a/ats-mini/Menu.cpp
++++ b/ats-mini/Menu.cpp
+@@ -20,6 +20,7 @@
+ #include "UpdateNotice.h"
+ #include "FreqPad.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ #include "OnAir.h"
+ #include "DigiPage.h"
+ #include "BandView.h"
+@@ -215,7 +216,9 @@ static const char *menu[] =
+ #define MENU_QTH          40  // RESONIK R6
+ #define MENU_AMP_CLASS    41  // Upstream v2.48
+ #define MENU_FT8HOP       42  // RESONIK R6
+-#define MENU_ABOUT        43
++#define MENU_PSKREP       43  // RESONIK R10
++#define MENU_CALLSIGN     44  // RESONIK R10
++#define MENU_ABOUT        45
+ // RESONIK R4: Wi-Fi mode, Wi-Fi Power and joining a network are one item,
+ // "Wi-Fi" (MENU_WIFIMODE), which opens the Wi-Fi page (WifiSetup.cpp)
+ 
+@@ -273,6 +276,8 @@ static const char *settings[] =
+   "Locator",
+   "Amp Class",
+   "FT8 Hop",
++  "PSK Report",
++  "Callsign",
+   "About",
+ };
+ 
+@@ -326,6 +331,7 @@ static const TileEntry tileHam[] =
+   { TI_CWSTRIP, TILE_SET | MENU_CWSTRIP }, { TI_FT8, TILE_SET | MENU_FT8 }, { TI_SCANNER, TILE_SET | MENU_FT8HOP },
+   { TI_LOG, TILE_SET | MENU_DIGI }, { TI_PERF, TILE_SET | MENU_DECAUDIO },
+   { TI_DOWNLOAD, TILE_SET | MENU_LOADEIBI }, { TI_GLOBE, TILE_SET | MENU_QTH },
++  { TI_NETWORK, TILE_SET | MENU_PSKREP }, { TI_HAM, TILE_SET | MENU_CALLSIGN },
+   { TI_GLOBE, TILE_SET | MENU_BPAREA }, { TI_PROP, TILE_SET | MENU_PROPAG },
+ };
+ static const TileEntry tileDisplay[] =
+@@ -2024,6 +2030,8 @@ static void clickSettings(int cmd, bool shortPress)
+     case MENU_BATTDISP:   currentCmd = CMD_BATTDISP;  break;
+     case MENU_DIGI:       digiPageOpen();             break;
+     case MENU_QTH:        locatorOpen();              break;
++    case MENU_CALLSIGN:   callsignOpen();             break;
++    case MENU_PSKREP:     currentCmd = CMD_PSKREP;    break;
+     case MENU_DECAUDIO:   currentCmd = CMD_DECAUDIO;  break;
+     case MENU_AMP_CLASS:  currentCmd = CMD_AMP_CLASS; break;
+     case MENU_FT8HOP:     currentCmd = CMD_FT8HOP;    break;
+@@ -2111,6 +2119,7 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
+     case CMD_UPDNOTICE:  updNoticeTurn(scrollDirection * enc); break;
+     case CMD_FREQPAD:    freqPadTurn(scrollDirection * enc); break;
+     case CMD_LOCATOR:    locatorTurn(scrollDirection * enc); break;
++    case CMD_CALLSIGN:   callsignTurn(scrollDirection * enc); break;
+     case CMD_ONAIR:      onAirTurn(scrollDirection * enc); break;
+     case CMD_BANDVIEW:   bandViewTurn(scrollDirection * enc); break;
+     case CMD_WIZARD:     wizardTurn(scrollDirection * enc); break;
+@@ -2128,6 +2137,9 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
+     case CMD_FT8HOP:
+       if(enc) { ft8HopIdx = !ft8HopIdx; prefsRequestSave(SAVE_SETTINGS); }
+       break;
++    case CMD_PSKREP:
++      if(enc) { pskRepIdx = (pskRepIdx + (enc > 0 ? 1 : 2)) % 3; prefsRequestSave(SAVE_SETTINGS); }
++      break;
+     case CMD_BPAREA:
+       bandPlanArea = wrap_range(bandPlanArea, scrollDirection * enc, 0, BP_AREA_COUNT - 1);
+       if(bandPlanArea == BP_AREA_IRAN) statusShow("Iran (EP)", "No 160, 80 or 30 m");
+@@ -2206,6 +2218,7 @@ bool clickHandler(uint16_t cmd, bool shortPress)
+     case CMD_UPDNOTICE:  updNoticeClick(shortPress); break;
+     case CMD_FREQPAD:    freqPadClick(shortPress); break;
+     case CMD_LOCATOR:    locatorClick(shortPress); break;
++    case CMD_CALLSIGN:   callsignClick(shortPress); break;
+     case CMD_ONAIR:      onAirClick(shortPress); break;
+     case CMD_DIGI:       digiClick(shortPress); break;
+     case CMD_BANDVIEW:   bandViewClick(shortPress); break;
+@@ -3295,6 +3308,7 @@ void drawSideBar(uint16_t cmd, int x, int y, int sx)
+     case CMD_DECAUDIO:   drawOptionList(settings[MENU_DECAUDIO], decAudioDesc, 2, decAudioIdx, x, y, sx); break;
+     case CMD_AMP_CLASS:  drawOptionList(settings[MENU_AMP_CLASS], ampClassDesc, 2, ampClassD ? 1 : 0, x, y, sx); break;
+     case CMD_FT8HOP:     drawOptionList(settings[MENU_FT8HOP], ft8HopDesc, 2, ft8HopIdx, x, y, sx); break;
++    case CMD_PSKREP:     drawOptionList(settings[MENU_PSKREP], pskRepDesc, 3, pskRepIdx, x, y, sx); break;
+     case CMD_BPAREA:     drawOptionList(settings[MENU_BPAREA], bandPlanAreaDesc, BP_AREA_COUNT, bandPlanArea, x, y, sx); break;
+     case CMD_KNOB:       drawOptionList(settings[MENU_KNOB], knobDesc, 2, encoderHalfStep ? 1 : 0, x, y, sx); break;
+     case CMD_FREQLOCK:   drawOptionList(settings[MENU_FREQLOCK], freqLockDesc, 2, freqLock, x, y, sx); break;
+@@ -3601,6 +3615,7 @@ static const char *tileValueLabel(uint16_t cmd, int i)
+     case CMD_DECAUDIO:  return(decAudioDesc[i]);
+     case CMD_AMP_CLASS: return(ampClassDesc[i]);
+     case CMD_FT8HOP:    return(ft8HopDesc[i]);
++    case CMD_PSKREP:    return(pskRepDesc[i]);
+     case CMD_KNOB:      return(knobDesc[i]);
+     case CMD_FREQLOCK:  return(freqLockDesc[i]);
+     case CMD_WIFIPOWER: return(wifiPowerDesc[i]);
+@@ -3653,6 +3668,7 @@ static bool tileValueGet(uint16_t cmd, TileValue &v)
+     case CMD_DECAUDIO:  v.count = 2; v.idx = decAudioIdx; return(true);
+     case CMD_AMP_CLASS: v.count = 2; v.idx = ampClassD ? 1 : 0; return(true);
+     case CMD_FT8HOP:    v.count = 2; v.idx = ft8HopIdx; return(true);
++    case CMD_PSKREP:    v.count = 3; v.idx = pskRepIdx; return(true);
+     case CMD_BPAREA:    v.count = BP_AREA_COUNT; v.idx = bandPlanArea; return(true);
+     case CMD_KNOB:      v.count = 2; v.idx = encoderHalfStep ? 1 : 0; return(true);
+     case CMD_FREQLOCK:  v.count = 2; v.idx = freqLock; return(true);
+@@ -3926,6 +3942,7 @@ void webMenuDef(String &j)
+   wjItem(j, CMD_CWSTRIP, "Receiver", "CW decoder strip", "b"); j += '}';
+   wjItem(j, CMD_AMP_CLASS, "Receiver", "Speaker amplifier. AB: cleanest sound. D: uses less current, may add noise on weak stations", "l"); j += ",\"o\":"; wjList(j, ampClassDesc, 2); j += '}';
+   wjItem(j, CMD_FT8HOP, "Receiver", "FT8/FT4 page: after two quiet minutes, go to the next band that is open now", "l"); j += ",\"o\":"; wjList(j, ft8HopDesc, 2); j += '}';
++  wjItem(j, CMD_PSKREP, "Receiver", "FT8/FT4 page: send the stations heard to PSK Reporter. Needs your callsign and locator on the radio, a clock, and Wi-Fi in a mode that connects. At exit: sent when the page is closed. Live: decoding pauses for a few slots about every ten minutes while the spots are sent", "l"); j += ",\"o\":"; wjList(j, pskRepDesc, 3); j += '}';
+   wjItem(j, CMD_DECAUDIO, "Receiver", "Decoder audio for FT8, FT4 and Digital. 3 kHz: fast, leave it there. 6 kHz: twice the input and the work, slower page; only if decoding seems weak", "l"); j += ",\"o\":"; wjList(j, decAudioDesc, 2); j += '}';
+   wjItem(j, CMD_LOGGER, "Receiver", "Signal logger", "l"); j += ",\"o\":"; wjList(j, loggerDesc, LOG_CLEAR); j += '}';
+   // Display
+@@ -3989,6 +4006,7 @@ void webMenuVals(String &j)
+   kv(CMD_AMP_CLASS, ampClassD ? 1 : 0);
+   kv(CMD_DSP_PATCHES, dspPatchesIdx);
+   kv(CMD_FT8HOP, ft8HopIdx);
++  kv(CMD_PSKREP, pskRepIdx);
+   kv(CMD_EIBI_REFRESH, eibiRefreshIdx);   // R8: EiBi page settings
+   kv(CMD_EIBI_TIMES, eibiTimesIdx);
+   kv(CMD_EIBI_RANGE, eibiRangeIdx);
+@@ -4095,6 +4113,7 @@ bool webMenuSet(uint16_t cmd, int32_t v)
+       if(!patchesSelect(v)) { statusShow("Patch request busy", "Try again when finished"); return(false); }
+       break;
+     case CMD_FT8HOP:     if(v < 0 || v > 1) return(false); ft8HopIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
++    case CMD_PSKREP:     if(v < 0 || v > 2) return(false); pskRepIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_REFRESH: if(v < 0 || v >= EIBI_REFRESH_COUNT) return(false); eibiRefreshIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_TIMES:   if(v < 0 || v > 1) return(false); eibiTimesIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_RANGE:   if(v < 0 || v > 1) return(false); eibiRangeIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+diff --git a/ats-mini/Menu.h b/ats-mini/Menu.h
+index dbfd3e5..f0a5558 100644
+--- a/ats-mini/Menu.h
++++ b/ats-mini/Menu.h
+@@ -81,6 +81,8 @@
+ #define CMD_EIBI_REFRESH 0x5500 // RESONIK R8: EiBi page settings (Web Control only;
+ #define CMD_EIBI_TIMES   0x5600 //   on the radio they are rows of the EiBi page)
+ #define CMD_EIBI_RANGE   0x5700
++#define CMD_PSKREP     0x5800 // RESONIK R10: PSK Reporter setting
++#define CMD_CALLSIGN   0x5900 // RESONIK R10: Callsign page
+ 
+ // RESONIK R5: setup wizard (Menu.cpp)
+ extern uint8_t wizardDone;
+diff --git a/ats-mini/Network.cpp b/ats-mini/Network.cpp
+index 9a4b9fb..1d831d7 100644
+--- a/ats-mini/Network.cpp
++++ b/ats-mini/Network.cpp
+@@ -20,6 +20,7 @@
+ #include "Ota.h"
+ #include "UpdateNotice.h"
+ #include "CwAudio.h"
++#include "PskReporter.h"
+ 
+ #define CONNECT_TIME  3000  // Time of inactivity to start connecting WiFi
+ #define WIFI_TOTAL_TIMEOUT  30000
+@@ -133,6 +134,7 @@ static char timeSyncDiag[48] = "";
+ #define NET_JOB_PROP 2
+ #define NET_JOB_REL  4   // RESONIK R5: new version notice
+ #define NET_JOB_NTP  8   // RESONIK R6: quick time check for the decoder pages
++#define NET_JOB_PSK  16  // RESONIK R10: spots for PSK Reporter
+ static TaskHandle_t netJobTask = nullptr;
+ static std::atomic<uint8_t> netJobs{0};
+ static std::atomic<bool> netJobBusy{false};
+@@ -256,6 +258,7 @@ static void netJobWork(void *)
+         httpTimeResult = ok ? 1 : 0;
+       }
+       if(jobs & NET_JOB_NTP) quickNtpSync();
++      if(jobs & NET_JOB_PSK) pskSendJob();
+       if(jobs & NET_JOB_PROP) propagationFetch();
+       if(jobs & NET_JOB_REL)
+       {
+@@ -345,6 +348,25 @@ void netRequestConnect()
+   connectRequested.store(true);
+ }
+ 
++// RESONIK R10: Sync Only switches Wi-Fi off as soon as the clock is set. Spots
++// waiting for PSK Reporter are sent first (the job is short; netStop() would
++// also wait for it), then the same message as before is shown.
++static const char *syncStopMsg = nullptr;
++static uint32_t syncStopAt = 0;
++
++static void syncFinished(const char *msg)
++{
++  if(pskSendWanted() && !netJobsBusy())
++  {
++    syncStopMsg = msg;
++    syncStopAt = millis();
++    netJobStart(NET_JOB_PSK);
++    return;
++  }
++  netStop();
++  statusShow(msg);
++}
++
+ bool netTickTime()
+ {
+   bool changed = false;
+@@ -379,11 +401,7 @@ bool netTickTime()
+     // RESONIK: while online, also fetch propagation data (in the background;
+     // not in Sync mode, which switches Wi-Fi off right away)
+     if(netState == NetState::Online && activeNetMode != NET_SYNC) netJobStart(NET_JOB_PROP);
+-    if(netState == NetState::Online && activeNetMode == NET_SYNC)
+-    {
+-      netStop();
+-      statusShow("Time synchronized");
+-    }
++    if(netState == NetState::Online && activeNetMode == NET_SYNC) syncFinished("Time synchronized");
+   }
+ 
+   // Accept a completed connection before checking its overall timeout.
+@@ -468,6 +486,14 @@ bool netTickTime()
+ 
+     case NetState::Online:
+     {
++      // R10: Sync Only was waiting for the PSK Reporter send
++      if(syncStopMsg && (!netJobsBusy() || now - syncStopAt >= 10000))
++      {
++        const char *msg = syncStopMsg;
++        netStop();                       // Also clears syncStopMsg
++        statusShow(msg);
++        break;
++      }
+       // Result of a web time request made in the background
+       int8_t result = httpTimeResult.exchange(-1);
+       // R6: the Date header is cut to whole seconds, so on average the time
+@@ -480,11 +506,7 @@ bool netTickTime()
+         httpTimeTried = HTTP_TIME_TRIES;   // Done for this connection
+         changed = true;
+         if(activeNetMode != NET_SYNC) netJobStart(NET_JOB_PROP);
+-        if(activeNetMode == NET_SYNC)
+-        {
+-          netStop();
+-          statusShow("Time set from web");
+-        }
++        if(activeNetMode == NET_SYNC) syncFinished("Time set from web");
+         break;
+       }
+       // Retry: right after joining Wi-Fi, DNS and routing are sometimes not ready yet.
+@@ -503,7 +525,12 @@ bool netTickTime()
+       if(activeNetMode != NET_SYNC && !netJobBusy && clockAvailable() &&
+          !audioSampling() && updNoticeDue(now))
+         netJobStart(NET_JOB_REL);
+-      if(activeNetMode == NET_SYNC && now - attemptStarted >= NTP_TIMEOUT)
++      // R10: PSK Reporter spots, in the background. Not while the audio is
++      // being sampled (Web Control kept Wi-Fi on under a decoder page): as
++      // for the new version notice, it waits until that ends.
++      if(activeNetMode != NET_SYNC && !netJobBusy && !audioSampling() && pskSendWanted())
++        netJobStart(NET_JOB_PSK);
++      if(activeNetMode == NET_SYNC && !syncStopMsg && now - attemptStarted >= NTP_TIMEOUT)
+       {
+         netStop();
+         statusShow("Time sync failed", timeSyncDiag[0] ? timeSyncDiag : nullptr, 20000);
+@@ -552,6 +579,7 @@ void netStop()
+   // still waiting is dropped. Pages that pause Wi-Fi wait for netJobsBusy()
+   // to clear instead, so this only waits when the user switches Wi-Fi off.
+   netJobs = 0;
++  syncStopMsg = nullptr;
+   for(uint32_t t = millis(); netJobBusy && millis() - t < 15000; ) delay(20);
+ 
+   // Online owns the SNTP client, including while waiting for the first reply.
+diff --git a/ats-mini/PskReporter.cpp b/ats-mini/PskReporter.cpp
+new file mode 100644
+index 0000000..d17ec24
+--- /dev/null
++++ b/ats-mini/PskReporter.cpp
+@@ -0,0 +1,370 @@
++//
++// RESONIK R10: PSK Reporter.
++//
++// The FT8 page (Ft8.cpp) hands every decoded message to pskAddDecode(). The
++// sender of each is worked out (PskReporter.h), stations already reported
++// within the hour are dropped, and the rest wait in a queue in PSRAM with
++// the time their transmission began.
++//
++// The FT8 page switches Wi-Fi off while it runs (ADC2, which the decoder
++// samples, is shared with the Wi-Fi radio), so nothing can be sent while it
++// is open, unless Web Control keeps Wi-Fi on. The queue is sent when Wi-Fi is
++// back: Network.cpp starts pskSendJob() in the network job task once Wi-Fi is
++// connected and the clock is right (in Sync Only mode just before Wi-Fi goes
++// off again). Datagrams go out at most once in five minutes, plus a random
++// delay, as PSK Reporter asks, unless a datagram is full.
++//
++// Also here: the Callsign page (Menu -> Ham & SWL -> Callsign), a copy of
++// the Locator page's way of typing: turn to change the character in the box,
++// click for the next box, a blank box saves, a short press leaves.
++//
++#include "Common.h"
++#include "Themes.h"
++#include "Menu.h"
++#include "Draw.h"
++#include "Utils.h"
++#include "Storage.h"
++#include "Locator.h"
++#include "PskReporter.h"
++#include "TcpMode.h"
++
++#include <atomic>
++#include <mutex>
++#include <time.h>
++#include <esp_heap_caps.h>
++#include <esp_random.h>
++#include <WiFi.h>
++#include <WiFiUdp.h>
++
++#ifndef PSK_REPORTER_PORT
++#define PSK_REPORTER_PORT  4739      // 14739 is the test listener, see pskreporter.info/pskdev#testing
++#endif
++#define PSK_REPORTER_HOST  "report.pskreporter.info"
++
++#define PSK_QUEUE        300         // Spots waiting; when full, the oldest go
++#define PSK_SEEN         256         // Stations remembered for the hourly repeat check
++#define PSK_BATCH        48          // Spots read from the queue at a time
++#define PSK_MAX_AGE_S    7200        // Older spots are dropped, not sent
++#define PSK_INTERVAL_MS  300000      // Between datagrams: five minutes ...
++#define PSK_JITTER_MS    45000       // ... and up to this much more, never in step with the clock
++#define PSK_RETRY_MS     120000      // After a failure
++#define PSK_LIVE_MS      600000      // Live: between pauses of the decoder (each costs a few slots)
++#define PSK_TEMPLATES_MS 3600000     // Record format descriptors: first three datagrams, then hourly
++
++uint8_t pskRepIdx = 0;
++const char *const pskRepDesc[3] = { "Off", "At exit", "Live" };
++char pskCallsign[PSK_CALL_MAX + 1] = "";
++
++static PskSpot *queue = nullptr;     // Ring: oldest at qHead
++static PskSeen *seen = nullptr;
++static int qHead = 0;
++static std::atomic<int> qCount{0};
++static uint32_t qRemoved = 0;        // Spots ever taken off the front, so a send can tell what a drop-oldest did meanwhile
++static std::mutex qMutex;
++
++static std::atomic<bool> haveNext{false};
++static std::atomic<uint32_t> nextSendMs{0};
++static std::atomic<bool> breakActive{false};   // The FT8 page paused decoding for a send
++static std::atomic<bool> breakJobDone{false};
++static std::atomic<int> lastResult{0};        // >0 spots sent, <0 failed; the main loop reports and clears it
++
++// Network job task only
++static volatile uint32_t reportsSent = 0;
++static uint32_t datagramsSent = 0;
++static uint32_t lastTemplatesMs = 0;
++static uint32_t lastIp = 0;
++static uint32_t sessionId = 0;
++static uint16_t localPort = 0;
++
++bool pskReady()
++{
++  return(pskRepIdx && pskCallValid(pskCallsign) && locValid(qthLocator));
++}
++
++// The page opened: say so when spots cannot be reported
++void pskNotice(bool haveClock)
++{
++  if(!pskRepIdx) return;
++  if(!pskCallValid(pskCallsign)) statusShow("PSK Reporter", "Set your callsign first");
++  else if(!locValid(qthLocator)) statusShow("PSK Reporter", "Set your locator first");
++  else if(!haveClock) statusShow("PSK Reporter", "No clock: not reporting");
++}
++
++static bool allocate()
++{
++  if(queue && seen) return(true);
++  void *q = heap_caps_calloc(PSK_QUEUE, sizeof(PskSpot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++  void *s = heap_caps_calloc(PSK_SEEN, sizeof(PskSeen), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++  if(!q || !s) { heap_caps_free(q); heap_caps_free(s); return(false); }
++  queue = (PskSpot *)q;
++  seen = (PskSeen *)s;
++  return(true);
++}
++
++// From the FT8 worker, once for each message of a decoded slot. slotStart is
++// the UTC second the transmission began in (not when it was decoded: PSK
++// Reporter checks that the time falls in the slot).
++void pskAddDecode(const char *text, int snr, uint32_t audioHz, uint32_t dialHz, uint8_t kind, uint8_t channel, uint32_t slotStart)
++{
++  if(!pskReady() || kind > 1) return;          // FT2 is not a PSK Reporter mode
++  PskSpot s;
++  memset(&s, 0, sizeof(s));
++  if(!pskSender(text, s.call, s.grid)) return;
++  s.snr = snr < -128 ? -128 : snr > 127 ? 127 : (int8_t)snr;
++  s.kind = kind;
++  s.hz = dialHz + audioHz;
++  s.t = slotStart;
++
++  std::lock_guard<std::mutex> lock(qMutex);
++  if(!allocate()) return;
++  if(pskSeenBefore(seen, PSK_SEEN, pskKey(s.call, channel), slotStart)) return;
++  int n = qCount.load();
++  if(n == PSK_QUEUE) { qHead = (qHead + 1) % PSK_QUEUE; qRemoved++; n--; }      // Full: the oldest goes
++  queue[(qHead + n) % PSK_QUEUE] = s;
++  qCount.store(n + 1);
++}
++
++int pskPending() { return(qCount.load()); }
++
++static bool due()
++{
++  return(!haveNext.load() || (int32_t)(millis() - nextSendMs.load()) >= 0);
++}
++
++static void scheduleNext(uint32_t afterMs)
++{
++  nextSendMs.store(millis() + afterMs);
++  haveNext.store(true);
++}
++
++// Live: the FT8 page asks whether it is time to pause. Needs a Wi-Fi mode
++// that connects to a network, and Web Control / a TCP program not using the
++// radio (those keep Wi-Fi on and the page runs with it).
++bool pskLiveWanted(bool haveClock)
++{
++  return(pskRepIdx == 2 && haveClock && pskReady() && qCount.load() > 0 && due() &&
++         wifiModeIdx != NET_OFF && wifiModeIdx != NET_AP_ONLY && !webControlActive() && !tcpClientActive());
++}
++void pskBreak(bool on) { breakJobDone.store(false); breakActive.store(on); }
++bool pskBreakActive() { return(breakActive.load()); }
++bool pskBreakDone() { return(breakJobDone.load()); }
++void pskBreakFailed() { scheduleNext(PSK_LIVE_MS); }          // No network: not again for ten minutes
++uint32_t pskSentTotal() { return(reportsSent); }
++
++// Network.cpp asks, with Wi-Fi up, whether a job should start
++bool pskSendWanted()
++{
++  return(pskReady() && qCount.load() > 0 && due() && clockAvailable());
++}
++
++// Copies up to n spots from the front of the queue, and says which spots
++// they are (qRemoved at the time)
++static int takeBatch(PskSpot *out, int n, uint32_t *firstId)
++{
++  std::lock_guard<std::mutex> lock(qMutex);
++  // Spots too old to be of use go first
++  uint32_t now = (uint32_t)time(nullptr);
++  while(qCount.load() > 0 && now - queue[qHead].t > PSK_MAX_AGE_S)
++  {
++    qHead = (qHead + 1) % PSK_QUEUE; qRemoved++; qCount.store(qCount.load() - 1);
++  }
++  int k = qCount.load() < n ? qCount.load() : n;
++  for(int i = 0 ; i < k ; i++) out[i] = queue[(qHead + i) % PSK_QUEUE];
++  *firstId = qRemoved;
++  return(k);
++}
++
++// Takes the sent spots off the queue, unless a full queue already dropped them
++static void doneBatch(uint32_t firstId, int used)
++{
++  std::lock_guard<std::mutex> lock(qMutex);
++  int32_t drop = (int32_t)(firstId + used - qRemoved);
++  if(drop > qCount.load()) drop = qCount.load();
++  if(drop > 0) { qHead = (qHead + drop) % PSK_QUEUE; qRemoved += drop; qCount.store(qCount.load() - drop); }
++}
++
++static void softwareName(char *s, size_t n)
++{
++  snprintf(s, n, "%s ats-mini v%d.%02d-r%d", FIRMWARE_BRAND, VER_APP / 100, VER_APP % 100, VER_RESONIK);
++}
++
++// In the network job task (core 0): sends what is waiting, a datagram at a time
++static void sendJob()
++{
++  if(!pskReady() || !clockAvailable() || getWiFiStatus() < 2 || WiFi.status() != WL_CONNECTED) return;
++
++  if(!sessionId)
++  {
++    sessionId = esp_random();
++    localPort = 49152 + esp_random() % 16384;       // The same source port for every datagram
++  }
++
++  IPAddress server;
++  if(!WiFi.hostByName(PSK_REPORTER_HOST, server))
++  {
++    lastResult.store(-1);
++    scheduleNext(PSK_RETRY_MS);
++    return;
++  }
++  WiFiUDP udp;
++  if(!udp.begin(localPort))
++  {
++    lastResult.store(-1);
++    scheduleNext(PSK_RETRY_MS);
++    return;
++  }
++
++  char software[48];
++  softwareName(software, sizeof(software));
++  uint8_t buf[PSK_DATAGRAM_MAX];
++  PskSpot batch[PSK_BATCH];
++  int total = 0;
++  bool failed = false;
++
++  for(int round = 0 ; round < 8 ; round++)
++  {
++    uint32_t firstId;
++    int n = takeBatch(batch, PSK_BATCH, &firstId);
++    if(!n) break;
++
++    // Descriptors in the first three datagrams, then once an hour, and again
++    // when the network address changed (a new connection may be seen by the
++    // server as a new sender)
++    uint32_t ip = (uint32_t)WiFi.localIP();
++    uint32_t nowMs = millis();
++    bool templates = datagramsSent < 3 || !lastTemplatesMs || nowMs - lastTemplatesMs >= PSK_TEMPLATES_MS || ip != lastIp;
++
++    size_t used = 0;
++    size_t len = pskBuildDatagram(buf, sizeof(buf), (uint32_t)time(nullptr), reportsSent, sessionId,
++                                  pskCallsign, qthLocator, software, templates, batch, n, &used);
++    if(!len || !used) { failed = true; break; }
++
++    if(!udp.beginPacket(server, PSK_REPORTER_PORT) || udp.write(buf, len) != len || !udp.endPacket())
++    {
++      failed = true;
++      break;
++    }
++    datagramsSent++;
++    reportsSent += used;
++    total += used;
++    if(templates) { lastTemplatesMs = nowMs ? nowMs : 1; lastIp = ip; }
++    doneBatch(firstId, (int)used);
++    if(qCount.load() > 0) delay(100);               // A full datagram: the next may follow at once
++  }
++  udp.stop();
++
++  if(total) lastResult.store(total);
++  else if(failed) lastResult.store(-1);
++  scheduleNext(failed && !total ? PSK_RETRY_MS : (pskRepIdx == 2 ? PSK_LIVE_MS : PSK_INTERVAL_MS) + esp_random() % PSK_JITTER_MS);
++}
++
++void pskSendJob()
++{
++  sendJob();
++  breakJobDone.store(true);            // Whatever came of it, a pause for it can end
++}
++
++// Main loop: a line when a send went (or did not)
++bool pskTick()
++{
++  int r = lastResult.exchange(0);
++  if(!r) return(false);
++  if(currentCmd != CMD_NONE) return(false);          // Not over a page the person is using
++  char line[24];
++  if(r > 0) snprintf(line, sizeof(line), "%d spot%s sent", r, r == 1 ? "" : "s");
++  else snprintf(line, sizeof(line), "Send failed, will retry");
++  statusShow("PSK Reporter", line);
++  return(true);
++}
++
++//
++// Callsign page
++//
++static char edit[PSK_CALL_MAX + 1];
++static int pos = 0;
++
++// Characters each box offers; ' ' is "the callsign ends here" (not in the first box)
++static const char *boxChars(int i)
++{
++  return(i ? " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/" : "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
++}
++
++void callsignOpen()
++{
++  memset(edit, ' ', PSK_CALL_MAX);
++  edit[PSK_CALL_MAX] = 0;
++  if(pskCallsign[0]) memcpy(edit, pskCallsign, strlen(pskCallsign));
++  else edit[0] = 'A';                                 // A starting point to turn from
++  pos = 0;
++  currentCmd = CMD_CALLSIGN;
++}
++
++void callsignTurn(int enc)
++{
++  const char *set = boxChars(pos);
++  int n = strlen(set);
++  const char *p = strchr(set, edit[pos]);
++  int i = p ? p - set : 0;
++  i = ((i + enc) % n + n) % n;
++  edit[pos] = set[i];
++  // A blank ends the callsign: nothing stays after it
++  if(edit[pos] == ' ') memset(edit + pos, ' ', PSK_CALL_MAX - pos);
++}
++
++static void finish(bool save)
++{
++  if(save)
++  {
++    char s[PSK_CALL_MAX + 1];
++    memcpy(s, edit, PSK_CALL_MAX); s[PSK_CALL_MAX] = 0;
++    char *sp = strchr(s, ' ');
++    if(sp) *sp = 0;
++    if(!pskCallValid(s))
++    {
++      statusShow("Callsign", "Not a valid callsign");
++      return;                                         // Stay and let the person correct it
++    }
++    if(strcmp(pskCallsign, s)) { strcpy(pskCallsign, s); prefsRequestSave(SAVE_SETTINGS); }
++  }
++  currentCmd = CMD_NONE;
++}
++
++void callsignClick(bool shortPress)
++{
++  if(shortPress) { finish(false); return; }
++  // Next box; a blank box, or the last one, saves
++  if(edit[pos] == ' ' || pos + 1 >= PSK_CALL_MAX) { finish(true); return; }
++  pos++;
++}
++
++void drawCallsign()
++{
++  spr.fillSprite(TH.bg);
++  spr.fillRoundRect(4, 3, 312, 24, 6, TH.menu_bg);
++  spr.setTextDatum(ML_DATUM);
++  spr.setTextColor(TH.menu_hdr);
++  spr.drawString("Callsign", 12, 15, uiFont(false));
++  spr.setTextDatum(MR_DATUM);
++  spr.drawString(pskCallsign[0] ? pskCallsign : "not set", 308, 15, uiFont(true));
++
++  // Twelve boxes, the one being changed highlighted
++  const int bw = 24, gap = 2, x0 = (320 - PSK_CALL_MAX * bw - (PSK_CALL_MAX - 1) * gap) / 2, y0 = 44, bh = 40;
++  spr.setTextDatum(MC_DATUM);
++  for(int i = 0 ; i < PSK_CALL_MAX ; i++)
++  {
++    int x = x0 + i * (bw + gap);
++    bool sel = i == pos;
++    spr.fillRoundRect(x, y0, bw, bh, 4, sel ? TH.menu_hl_bg : TH.menu_bg);
++    spr.drawRoundRect(x, y0, bw, bh, 4, sel ? TH.menu_hl_text : TH.menu_border);
++    char c[2] = { edit[i] == ' ' ? '-' : edit[i], 0 };
++    spr.setTextColor(sel ? TH.menu_hl_text : (edit[i] == ' ' ? TH.text_muted : TH.text));
++    spr.drawString(c, x + bw / 2, y0 + bh / 2 + 1, &lgfx::fonts::FreeSansBold12pt7b);
++  }
++
++  spr.setTextColor(TH.text_muted);
++  spr.drawString("Sent to PSK Reporter as the receiver", 160, 108, uiFont(true));
++  spr.drawString(pos ? "Letter, digit, / or - to end" : "Letter or digit", 160, 128, uiFont(true));
++
++  spr.setTextDatum(BC_DATUM);
++  spr.drawString("Turn: change  Click: next/save  Press: cancel", 160, 169, uiFont(true));
++}
+diff --git a/ats-mini/PskReporter.h b/ats-mini/PskReporter.h
+new file mode 100644
+index 0000000..e66ef6c
+--- /dev/null
++++ b/ats-mini/PskReporter.h
+@@ -0,0 +1,290 @@
++#ifndef PSKREPORTER_H
++#define PSKREPORTER_H
++
++// RESONIK R10: PSK Reporter. Spots of the stations the FT8 and FT4 page
++// decodes are sent to pskreporter.info, the way WSJT-X does it: IPFIX
++// datagrams (RFC 5101) to report.pskreporter.info, UDP port 4739. The format
++// is described at https://pskreporter.info/pskdev.html
++//
++// Pure helpers here (no Arduino, host tested): who sent a message, the
++// one-per-hour repeat check and the datagram builder. The queue, the sender
++// and the Callsign editor are in PskReporter.cpp.
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <ctype.h>
++
++#define PSK_CALL_MAX       12     // Characters of a callsign, without the NUL
++#define PSK_DATAGRAM_MAX   1200   // Bytes of a datagram, well inside one Ethernet frame
++#define PSK_REPEAT_S       3600   // The same station on the same channel is reported once an hour
++
++typedef struct
++{
++  char call[PSK_CALL_MAX + 1];    // Callsign of the sender
++  char grid[5];                   // Its locator when the message had one, else ""
++  int8_t snr;                     // dB
++  uint8_t kind;                   // 0 FT8, 1 FT4
++  uint32_t hz;                    // Dial frequency plus audio frequency, Hz
++  uint32_t t;                     // When the transmission started, UTC seconds
++} PskSpot;
++
++// A callsign as PSK Reporter wants it: capitals, digits and '/', three to
++// twelve characters, at least one letter and one digit, no '/' at the ends
++static inline bool pskCallValid(const char *s)
++{
++  size_t n = strlen(s);
++  if(n < 3 || n > PSK_CALL_MAX) return(false);
++  bool letter = false, digit = false;
++  for(size_t i = 0 ; i < n ; i++)
++  {
++    char c = s[i];
++    if(c >= 'A' && c <= 'Z') letter = true;
++    else if(c >= '0' && c <= '9') digit = true;
++    else if(c != '/' || i == 0 || i == n - 1) return(false);
++  }
++  return(letter && digit);
++}
++
++// The four-character locator of a message ("FN42"); RR73 is not one
++static inline bool pskGridValid(const char *s)
++{
++  if(strlen(s) != 4) return(false);
++  if(s[0] < 'A' || s[0] > 'R' || s[1] < 'A' || s[1] > 'R') return(false);
++  if(s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9') return(false);
++  return(strcmp(s, "RR73") != 0);
++}
++
++// What may stand between CQ and the callsign: DX, two to four letters, or three digits
++static inline bool pskCqModifier(const char *s)
++{
++  size_t n = strlen(s);
++  if(n == 3 && isdigit((unsigned char)s[0]) && isdigit((unsigned char)s[1]) && isdigit((unsigned char)s[2])) return(true);
++  if(n < 2 || n > 4) return(false);
++  for(size_t i = 0 ; i < n ; i++) if(s[i] < 'A' || s[i] > 'Z') return(false);
++  return(true);
++}
++
++// Who sent a decoded message, and the locator it carries, the way WSJT-X
++// works it out for PSK Reporter:
++//   CQ [DX|NA|POTA|123] CALL [GRID]   the sender is CALL
++//   TO FROM [GRID|report|RR73|73]     the sender is FROM
++// Hashed callsigns (<...>) are not reported as senders. Returns false for
++// anything else (free text, telemetry, odd messages). call has room for
++// PSK_CALL_MAX + 1 characters, grid for 5; grid is "" when there is none.
++static inline bool pskSender(const char *text, char *call, char *grid)
++{
++  char tok[4][PSK_CALL_MAX + 3];
++  int n = 0;
++  const char *p = text;
++  while(n < 4)
++  {
++    while(*p == ' ') p++;
++    if(!*p) break;
++    size_t len = 0;
++    while(p[len] && p[len] != ' ') len++;
++    if(len >= sizeof(tok[0])) { strcpy(tok[n], "#"); }     // Too long for any callsign: never valid
++    else
++    {
++      for(size_t i = 0 ; i < len ; i++) tok[n][i] = toupper((unsigned char)p[i]);
++      tok[n][len] = 0;
++    }
++    n++;
++    p += len;
++  }
++  grid[0] = 0;
++  if(n < 2) return(false);
++
++  int ci;
++  if(!strcmp(tok[0], "CQ") || !strcmp(tok[0], "DE") || !strcmp(tok[0], "QRZ"))
++  {
++    if(pskCallValid(tok[1])) ci = 1;
++    else if(n > 2 && pskCqModifier(tok[1]) && pskCallValid(tok[2])) ci = 2;
++    else return(false);
++  }
++  else
++  {
++    // TO FROM: the first is a callsign or a hashed one, the second the sender
++    if(!(pskCallValid(tok[0]) || tok[0][0] == '<') || !pskCallValid(tok[1])) return(false);
++    ci = 1;
++  }
++  strcpy(call, tok[ci]);
++  if(ci + 1 < n && pskGridValid(tok[ci + 1])) strcpy(grid, tok[ci + 1]);
++  return(true);
++}
++
++//
++// Repeats: a station is reported once an hour per channel (a channel is one
++// band in one mode), as the PSK Reporter notes ask. A small table of hashes.
++//
++typedef struct { uint32_t key; uint32_t t; } PskSeen;
++
++static inline uint32_t pskKey(const char *call, uint8_t channel)
++{
++  uint32_t h = 2166136261u;
++  for( ; *call ; call++) { h ^= (uint8_t)*call; h *= 16777619u; }
++  h ^= channel; h *= 16777619u;
++  return(h ? h : 1);                    // 0 marks a free entry
++}
++
++// True if this was already reported less than an hour ago; otherwise it is
++// remembered (at time t) and false comes back
++static inline bool pskSeenBefore(PskSeen *tab, int n, uint32_t key, uint32_t t)
++{
++  for(int i = 0 ; i < n ; i++)
++    if(tab[i].key == key)
++    {
++      if(t - tab[i].t < PSK_REPEAT_S) return(true);
++      tab[i].t = t;
++      return(false);
++    }
++  int victim = 0;
++  for(int i = 0 ; i < n ; i++)
++  {
++    if(!tab[i].key) { victim = i; break; }
++    if(tab[i].t < tab[victim].t) victim = i;
++  }
++  tab[victim].key = key;
++  tab[victim].t = t;
++  return(false);
++}
++
++//
++// The datagram (https://pskreporter.info/pskdev.html, "Cookie Cutter"). All
++// numbers are big endian. Header, then (now and then) the two record format
++// descriptors, then the receiver record and the sender records, each padded
++// with zeros to a multiple of four bytes.
++//
++#define PSK_TEMPLATE_RX    0x9992     // Receiver: callsign, locator, decoding software
++#define PSK_TEMPLATE_TX    0x9996     // Sender: callsign, frequency, SNR, mode, source, locator, time
++
++static const uint8_t pskRxDescriptor[] =
++{
++  0x00, 0x03, 0x00, 0x24, 0x99, 0x92, 0x00, 0x03, 0x00, 0x01,
++  0x80, 0x02, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // receiverCallsign
++  0x80, 0x04, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // receiverLocator
++  0x80, 0x08, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // decodingSoftware
++  0x00, 0x00
++};
++
++static const uint8_t pskTxDescriptor[] =
++{
++  0x00, 0x02, 0x00, 0x3C, 0x99, 0x96, 0x00, 0x07,
++  0x80, 0x01, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // senderCallsign
++  0x80, 0x05, 0x00, 0x04, 0x00, 0x00, 0x76, 0x8F,     // frequency, 4 bytes
++  0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x76, 0x8F,     // sNR, 1 byte
++  0x80, 0x0A, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // mode
++  0x80, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x76, 0x8F,     // informationSource, 1 byte
++  0x80, 0x03, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // senderLocator
++  0x00, 0x96, 0x00, 0x04                              // flowStartSeconds, 4 bytes
++};
++
++static inline const char *pskModeName(uint8_t kind) { return(kind == 1 ? "FT4" : "FT8"); }
++
++static inline size_t pskStrSize(const char *s) { size_t n = strlen(s); return(1 + (n > 254 ? 254 : n)); }
++static inline size_t pskPad4(size_t n) { return((n + 3) & ~(size_t)3); }
++
++static inline void pskPut16(uint8_t *&p, uint16_t v) { *p++ = (uint8_t)(v >> 8); *p++ = (uint8_t)v; }
++static inline void pskPut32(uint8_t *&p, uint32_t v) { pskPut16(p, (uint16_t)(v >> 16)); pskPut16(p, (uint16_t)v); }
++static inline void pskPutStr(uint8_t *&p, const char *s)
++{
++  size_t n = strlen(s);
++  if(n > 254) n = 254;
++  *p++ = (uint8_t)n;
++  memcpy(p, s, n);
++  p += n;
++}
++
++static inline size_t pskSpotSize(const PskSpot &s)
++{
++  return(pskStrSize(s.call) + 4 + 1 + pskStrSize(pskModeName(s.kind)) + 1 + pskStrSize(s.grid) + 4);
++}
++
++// Builds one datagram into buf (cap bytes) holding as many of the n spots as
++// fit, in order. now is the time of sending, seq the number of reports sent
++// before this datagram, id the random number that stays the same for the
++// session. templates: put the record format descriptors in. Returns the
++// length, or 0 if not even one spot fits; *used is how many spots went in.
++static inline size_t pskBuildDatagram(uint8_t *buf, size_t cap, uint32_t now, uint32_t seq, uint32_t id,
++                                      const char *rxCall, const char *rxLoc, const char *software,
++                                      bool templates, const PskSpot *spots, size_t n, size_t *used)
++{
++  *used = 0;
++  size_t rxSize = pskPad4(4 + pskStrSize(rxCall) + pskStrSize(rxLoc) + pskStrSize(software));
++  size_t fixed = 16 + (templates ? sizeof(pskRxDescriptor) + sizeof(pskTxDescriptor) : 0) + rxSize + 4;
++  size_t body = 0, k = 0;
++  while(k < n && fixed + pskPad4(body + pskSpotSize(spots[k])) <= cap) body += pskSpotSize(spots[k++]);
++  if(!k) return(0);
++
++  uint8_t *p = buf;
++  pskPut16(p, 0x000A);                  // IPFIX version 10
++  pskPut16(p, 0);                       // Length, filled in below
++  pskPut32(p, now);
++  pskPut32(p, seq);
++  pskPut32(p, id);
++  if(templates)
++  {
++    memcpy(p, pskRxDescriptor, sizeof(pskRxDescriptor)); p += sizeof(pskRxDescriptor);
++    memcpy(p, pskTxDescriptor, sizeof(pskTxDescriptor)); p += sizeof(pskTxDescriptor);
++  }
++
++  uint8_t *rx = p;                      // Receiver record
++  pskPut16(p, PSK_TEMPLATE_RX);
++  pskPut16(p, (uint16_t)rxSize);
++  pskPutStr(p, rxCall);
++  pskPutStr(p, rxLoc);
++  pskPutStr(p, software);
++  while((size_t)(p - rx) < rxSize) *p++ = 0;
++
++  uint8_t *tx = p;                      // Sender records
++  pskPut16(p, PSK_TEMPLATE_TX);
++  pskPut16(p, (uint16_t)(4 + pskPad4(body)));
++  for(size_t i = 0 ; i < k ; i++)
++  {
++    pskPutStr(p, spots[i].call);
++    pskPut32(p, spots[i].hz);
++    *p++ = (uint8_t)spots[i].snr;
++    pskPutStr(p, pskModeName(spots[i].kind));
++    *p++ = 1;                           // Automatically extracted
++    pskPutStr(p, spots[i].grid);
++    pskPut32(p, spots[i].t);
++  }
++  while((size_t)(p - tx) < 4 + pskPad4(body)) *p++ = 0;
++
++  size_t len = (size_t)(p - buf);
++  buf[2] = (uint8_t)(len >> 8);
++  buf[3] = (uint8_t)len;
++  *used = k;
++  return(len);
++}
++
++//
++// Firmware side (PskReporter.cpp)
++//
++extern uint8_t pskRepIdx;                       // Setting: 0 Off, 1 At exit, 2 Live
++extern const char *const pskRepDesc[3];
++extern char pskCallsign[PSK_CALL_MAX + 1];      // "" (not set) or "EP2MHB"
++
++bool pskReady();                                // On, with a callsign and a locator
++void pskNotice(bool haveClock);                 // FT8 page opened: say if spots will not be reported
++void pskAddDecode(const char *text, int snr, uint32_t audioHz, uint32_t dialHz,
++                  uint8_t kind, uint8_t channel, uint32_t slotStart);   // From the FT8 worker
++// "Live": now and then the FT8 page stops decoding for as long as the send takes
++bool pskLiveWanted(bool haveClock);             // Time for a pause (and one is useful)
++void pskBreak(bool on);                         // The page started / ended a pause
++bool pskBreakActive();                          // CwAudio.cpp: bring Wi-Fi up for the pause
++bool pskBreakDone();                            // The send job has run
++void pskBreakFailed();                          // The pause ran out of time: try again later
++uint32_t pskSentTotal();                        // Spots sent since power on
++int pskPending();                               // Spots waiting to be sent
++bool pskSendWanted();                           // Spots waiting, the five minutes are up, Wi-Fi may be used
++void pskSendJob();                              // In the network job task: sends what is waiting
++bool pskTick();                                 // From the main loop: says how a send went
++
++// The Callsign editor page (as the Locator page)
++void callsignOpen();
++void callsignTurn(int enc);
++void callsignClick(bool shortPress);
++void drawCallsign();
++
++#endif // PSKREPORTER_H
+diff --git a/ats-mini/Storage.cpp b/ats-mini/Storage.cpp
+index ea7e5c9..a8482ea 100644
+--- a/ats-mini/Storage.cpp
++++ b/ats-mini/Storage.cpp
+@@ -1,6 +1,7 @@
+ #include "Common.h"
+ #include "Storage.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ #include "EIBI.h"
+ #include "Ft8.h"
+ #include "BandPlan.h"
+@@ -261,6 +262,8 @@ void prefsSave(uint32_t items)
+     prefs.putUChar("Wizard",      wizardDone);     // Setup wizard done (RESONIK R5)
+     prefs.putString("Qth",        qthLocator);     // My locator (RESONIK R6)
+     prefs.putUChar("Ft8Hop",      ft8HopIdx);      // FT8 Hop (RESONIK R6)
++    prefs.putUChar("PskRep",      pskRepIdx);      // PSK Reporter on/off (RESONIK R10)
++    prefs.putString("PskCall",    pskCallsign);    // My callsign (RESONIK R10)
+     prefs.putUChar("EibiRef",     eibiRefreshIdx); // EiBi page: Refresh (RESONIK R8)
+     prefs.putUChar("EibiTim",     eibiTimesIdx);   // EiBi page: Times, 0 Local 1 UTC (RESONIK R8)
+     prefs.putUChar("EibiRng",     eibiRangeIdx);   // EiBi page: Range, 0 All LW-SW 1 Current band (RESONIK R8)
+@@ -389,6 +392,11 @@ bool prefsLoad(uint32_t items)
+       if(locValid(q.c_str())) { strncpy(qthLocator, q.c_str(), 6); qthLocator[6] = 0; }
+     }
+     ft8HopIdx      = prefs.getUChar("Ft8Hop", 0) ? 1 : 0;     // FT8 Hop (RESONIK R6)
++    pskRepIdx      = prefs.getUChar("PskRep", 0) > 2 ? 0 : prefs.getUChar("PskRep", 0);     // PSK Reporter (RESONIK R10)
++    {
++      String c = prefs.getString("PskCall", "");              // My callsign (RESONIK R10)
++      if(pskCallValid(c.c_str())) { strncpy(pskCallsign, c.c_str(), PSK_CALL_MAX); pskCallsign[PSK_CALL_MAX] = 0; }
++    }
+     eibiRefreshIdx = prefs.getUChar("EibiRef", 0) % EIBI_REFRESH_COUNT;   // RESONIK R8
+     eibiTimesIdx   = prefs.getUChar("EibiTim", 0) ? 1 : 0;                 // RESONIK R8
+     eibiRangeIdx   = prefs.getUChar("EibiRng", 0) ? 1 : 0;                 // RESONIK R8
+diff --git a/ats-mini/ats-mini.ino b/ats-mini/ats-mini.ino
+index 2c52886..bf29f76 100644
+--- a/ats-mini/ats-mini.ino
++++ b/ats-mini/ats-mini.ino
+@@ -31,6 +31,7 @@
+ #include "DigiPage.h"
+ #include "BandView.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ #include "OnAir.h"
+ #include <stdlib.h>
+ #include <time.h>
+@@ -1190,7 +1191,7 @@ void loop()
+   // Disable commands control
+   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
+   {
+-    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY && currentCmd != CMD_CWDEC && currentCmd != CMD_FT8 && currentCmd != CMD_WIFISETUP && currentCmd != CMD_UPDNOTICE && currentCmd != CMD_FREQPAD && currentCmd != CMD_DIGI && currentCmd != CMD_BANDVIEW && currentCmd != CMD_WIZARD && currentCmd != CMD_PROPAG && currentCmd != CMD_LOCATOR && currentCmd != CMD_ONAIR)
++    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY && currentCmd != CMD_CWDEC && currentCmd != CMD_FT8 && currentCmd != CMD_WIFISETUP && currentCmd != CMD_UPDNOTICE && currentCmd != CMD_FREQPAD && currentCmd != CMD_DIGI && currentCmd != CMD_BANDVIEW && currentCmd != CMD_WIZARD && currentCmd != CMD_PROPAG && currentCmd != CMD_LOCATOR && currentCmd != CMD_CALLSIGN && currentCmd != CMD_ONAIR)
+     {
+       tileReturnCancel();
+       currentCmd = CMD_NONE;
+@@ -1246,6 +1247,7 @@ void loop()
+   needRedraw |= bandViewTick();    // RESONIK R5: Band View sweeps
+   needRedraw |= propagationTick(); // RESONIK R6: propagation page updates
+   needRedraw |= locatorTick();     // RESONIK R6: locator set from Web Control
++  needRedraw |= pskTick();         // RESONIK R10: PSK Reporter send result
+   needRedraw |= wifiPopupTick();   // RESONIK R6: Wi-Fi connected box
+   needRedraw |= onAirTick();       // RESONIK R6: On Air list, every minute
+   needRedraw |= wizardTick();      // RESONIK R5: setup wizard at first start
+diff --git a/changelog/+psk-reporter.added.md b/changelog/+psk-reporter.added.md
+new file mode 100644
+index 0000000..ca20956
+--- /dev/null
++++ b/changelog/+psk-reporter.added.md
+@@ -0,0 +1 @@
++FT8/FT4 page: send the stations heard to PSK Reporter (Menu → Ham & SWL → PSK Report, with your Callsign and Locator set). At exit sends when the page is closed and Wi-Fi is back; Live pauses decoding for a few slots about every ten minutes, brings Wi-Fi up, sends the spots and carries on.
