@@ -1,0 +1,4 @@
+f764ed4f1e5003f379e8b61bfa45b485ba7089e099ebc5224c84b139256828ba  resonik-wspr2-ospi-8mb-FULL-FLASH.bin
+ced3f9a66e41245f20697272f6ea92e328c936668fb1dab98dd6dc89e7dffb4d  resonik-wspr2-ospi-app-OTA.bin
+37f20b957f32d43ee8b8b4ad87f201a46f24370afbd538e8dcec747e53e4241c  resonik-wspr2-qspi-8mb-FULL-FLASH.bin
+d5fdbee58bec7703b8e4b607bbe847de26f5bc355ef84aceeca5bf3b9ec3667e  resonik-wspr2-qspi-app-OTA.bin
