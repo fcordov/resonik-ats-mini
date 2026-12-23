@@ -1,4 +1,4 @@
-# RESONIK ATS Mini firmware, fork with PSK Reporter and WSPR
+# RESONIK ATS Mini firmware, fork with FT8 and WSPR reported onto PSK reporter and WSPRnet
 
 > **Unofficial fork** of [ep3mhb/resonik-ats-mini](https://github.com/ep3mhb/resonik-ats-mini) (RESONIK edition of the ATS Mini firmware by Mohammad Bahrololoum, EP2MHB), which is itself built on [esp32-si4732/ats-mini](https://github.com/esp32-si4732/ats-mini). It is not made or endorsed by the RESONIK author. The RESONIK name and symbol are the original project's; the licence covers the code only.
 
