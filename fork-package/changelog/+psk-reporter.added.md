@@ -1,0 +1,1 @@
+FT8/FT4 page: send the stations heard to PSK Reporter (Menu → Ham & SWL → PSK Report, with your Callsign and Locator set). At exit sends when the page is closed and Wi-Fi is back; Live pauses decoding for a few slots about every ten minutes, brings Wi-Fi up, sends the spots and carries on.

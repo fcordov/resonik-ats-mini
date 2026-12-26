@@ -1,0 +1,2988 @@
+diff --git a/ats-mini/CwAudio.cpp b/ats-mini/CwAudio.cpp
+index 60b59ae..b4ea38d 100644
+--- a/ats-mini/CwAudio.cpp
++++ b/ats-mini/CwAudio.cpp
+@@ -15,6 +15,7 @@
+ #include "Menu.h"
+ #include "Draw.h"
+ #include "CwAudio.h"
++#include "PskReporter.h"
+ #include <esp_heap_caps.h>
+ #include "CwDecoder.h"
+ #include "Ft8.h"
+@@ -519,7 +520,18 @@ bool cwAudioTick()
+   // Not while Web Control is open: then the page runs with Wi-Fi on, so it
+   // can be watched and used from the browser (R4 test). R5: nor while a
+   // program is on the TCP port
+-  if(page && wifiOn() && !wifiPaused && !netJobsBusy() && !wifiInUse())
++  // R10: PSK Reporter "Live": the FT8 page pauses decoding and asks for
++  // Wi-Fi for as long as a send takes, then it goes off again below
++  bool pskBreak = page && pskBreakActive();
++  static bool pskBreakInit = false;
++  if(pskBreak)
++  {
++    if(wifiPaused) { wifiPaused = false; netInit(wifiModeIdx); pskBreakInit = true; }
++    else if(!wifiOn() && !pskBreakInit) { netInit(wifiModeIdx); pskBreakInit = true; }
++  }
++  else pskBreakInit = false;
++
++  if(page && !pskBreak && wifiOn() && !wifiPaused && !netJobsBusy() && !wifiInUse())
+   {
+     netStop();
+     wifiPaused = true;
+diff --git a/ats-mini/Draw.cpp b/ats-mini/Draw.cpp
+index 270ebc0..3a0d648 100644
+--- a/ats-mini/Draw.cpp
++++ b/ats-mini/Draw.cpp
+@@ -13,6 +13,7 @@
+ #include "UpdateNotice.h"
+ #include "FreqPad.h"
+ #include "Locator.h"
++#include "PskReporter.h"
+ #include "OnAir.h"
+ #include "DigiPage.h"
+ #include "BandView.h"
+@@ -600,6 +601,14 @@ void drawScreen()
+     return;
+   }
+ 
++  // Callsign page (RESONIK R10)
++  if(currentCmd==CMD_CALLSIGN)
++  {
++    drawCallsign();
++    spr.pushSprite(0, 0);
++    return;
++  }
++
+   // Number pad (RESONIK R5)
+   if(currentCmd==CMD_FREQPAD)
+   {
+diff --git a/ats-mini/Ft8.cpp b/ats-mini/Ft8.cpp
+index a0d6665..5f50efc 100644
+--- a/ats-mini/Ft8.cpp
++++ b/ats-mini/Ft8.cpp
+@@ -34,6 +34,9 @@
+ #include "Ft8Rx.h"
+ #include "Resonik.h"
+ #include "Locator.h"
++#include "PskReporter.h"
++#include "Wspr.h"
++#include "WsprNet.h"
+ 
+ #include <sys/time.h>
+ #include <esp_heap_caps.h>
+@@ -55,6 +58,8 @@ static volatile bool running = false;     // The worker should process audio
+ static volatile uint32_t generation = 0;  // Bumped on every start and band change
+ static uint32_t cpuSaved = 0;
+ static int channel = 2;                   // 40 m until a band says otherwise
++static bool wsprMode = false;             // R11: the page was opened as WSPR (its own channels), not as FT8/FT4/FT2
++static int collectChannel = 2;            // R10: the channel the slot being collected is heard on
+ static int wantChannel = -1;              // R5: channel asked for from Web Control
+ static volatile int wantKind = 0;         // Protocol of the channel (0 FT8, 1 FT4, 2 FT2); the worker switches
+ static volatile int wantRate = Ft8Rx::FS;  // R5: sample rate (Decoder Audio setting); the worker switches
+@@ -264,7 +269,117 @@ static void feed(uint32_t *pos, uint32_t end)
+   }
+ }
+ 
+-static void decodeSlot(uint32_t slot)
++//
++// RESONIK R11: WSPR. Windows are two minutes, from the even minute; the
++// buffer of a window starts 1 s before it (Wspr.h). Decoding is done by a task
++// of Wspr.cpp, which reports here.
++//
++#define WSPR_WINDOW_MS   120000
++static uint32_t wsprWindowsSinceSend = 0;       // Windows collected since the last pause for a send
++static volatile bool wsprPauseWanted = false;   // Worker -> page: the next window is skipped for a Wi-Fi send
++static uint32_t wsprLastDialHz = 0;
++static volatile uint32_t inFt8 = 0, inWspr = 0;    // R11: messages decoded since power on, for the footer
++
++static void wsprSpots(const Wspr::Spot *sp, int n, uint32_t windowStart, uint32_t dialHz)
++{
++  if(!lock) return;
++  static Ft8Rx::Msg found[LOG_MAX];
++  int k = n < LOG_MAX ? n : LOG_MAX;
++  for(int i = 0 ; i < k ; i++)
++  {
++    snprintf(found[i].text, sizeof(found[i].text), "%s %s %d", sp[i].call, sp[i].grid, sp[i].dbm);
++    found[i].snr = (int8_t)sp[i].snr;
++    found[i].freq = (uint16_t)lroundf(sp[i].freq);
++    found[i].dt = sp[i].dt;
++  }
++  // Strongest first
++  for(int i = 1 ; i < k ; i++)
++    for(int j = i ; j > 0 && found[j].snr > found[j - 1].snr ; j--) { Ft8Rx::Msg tmp = found[j]; found[j] = found[j - 1]; found[j - 1] = tmp; }
++  uint32_t slot = (windowStart + 1) / (WSPR_WINDOW_MS / 1000);
++  xSemaphoreTake(lock, portMAX_DELAY);
++  int keep = logCount + k > LOG_MAX ? LOG_MAX - k : logCount;
++  if(keep < 0) keep = 0;
++  memmove(logBuf + k, logBuf, keep * sizeof(LogEntry));
++  for(int i = 0 ; i < k ; i++) { logBuf[i].m = found[i]; logBuf[i].slot = slot; }
++  logCount = keep + k > LOG_MAX ? LOG_MAX : keep + k;
++  lastDecoded = k;
++  batchCount = k;
++  batchSerial++;
++  changes++;
++  xSemaphoreGive(lock);
++  inWspr = inWspr + n;
++  for(int i = 0 ; i < n ; i++)
++    wsprNetAdd(sp[i].call, sp[i].grid, sp[i].dbm, sp[i].drift, sp[i].snr, sp[i].dt, sp[i].freq, windowStart, dialHz);
++}
++
++// Audio of the ring into the WSPR front end
++static void wsprFeedRing(uint32_t *pos, uint32_t end)
++{
++  if((int32_t)(end - *pos) <= 0) { if((int32_t)(end - *pos) < 0) *pos = end; return; }
++  if(end - *pos > RING_SAMPLES - Ft8Rx::FS_MAX) *pos = end - (RING_SAMPLES - Ft8Rx::FS_MAX);
++  while(*pos != end)
++  {
++    uint32_t idx = *pos % RING_SAMPLES;
++    uint32_t n = end - *pos;
++    if(n > RING_SAMPLES - idx) n = RING_SAMPLES - idx;
++    if(n > 480) n = 480;
++    wsprFeed(ring + idx, n);
++    *pos += n;
++  }
++}
++
++// One round of the worker for a WSPR channel. The collection of window W
++// runs from W * 120 s - 1 s to W * 120 s + 119 s of UTC.
++static void wsprStep(uint32_t *gen, uint32_t *pos, int64_t *win, uint32_t written)
++{
++  if(!slotUsesClock) { *gen = generation; *pos = written; collecting = false; return; }   // Needs the clock
++  int64_t ms = slotClockMs() + 1000;
++  int64_t now = ms / WSPR_WINDOW_MS;
++  uint32_t msIn = (uint32_t)(ms % WSPR_WINDOW_MS);
++  if(*gen != generation)
++  {
++    // Started, or the band changed: this window can only be collected from now on
++    *gen = generation;
++    *pos = written;
++    *win = now;
++    collectChannel = channel;
++    collecting = msIn < 500;
++    wsprBegin(collecting);
++    return;
++  }
++  if(now != *win)
++  {
++    uint32_t back = msIn * (wantRate / 1000);
++    uint32_t edge = back < written ? written - back : 0;
++    if((int32_t)(edge - *pos) < 0) edge = *pos;
++    wsprFeedRing(pos, edge);
++    int decChannel = collectChannel;
++    uint32_t start = (uint32_t)(*win * (WSPR_WINDOW_MS / 1000));           // The even minute, as wsprnet.org wants it
++    bool had = collecting;
++    wsprWindowDone(start, ft8ChannelFreq(decChannel));
++    *win = now;
++    collectChannel = channel;
++    collecting = true;
++    wsprBegin(true);
++    if(had) wsprWindowsSinceSend++;
++    // Live: with spots waiting after four windows, the next one is given to Wi-Fi
++    if(wsprNetBreakWanted() && wsprWindowsSinceSend >= 4) wsprPauseWanted = true;
++    written = audioFt8Written();
++  }
++  wsprFeedRing(pos, written);
++  // A waterfall row now and then
++  uint8_t row[WF_W];
++  if(wsprWaterfallRow(row, WF_W))
++  {
++    xSemaphoreTake(lock, portMAX_DELAY);
++    memcpy(wf[wfHead], row, WF_W);
++    wfHead = (wfHead + 1) % WF_H;
++    if(wfCount < WF_H) wfCount++;
++    xSemaphoreGive(lock);
++  }
++}
++
++static void decodeSlot(uint32_t slot, int ch, uint32_t gen)
+ {
+   static Ft8Rx::Msg found[LOG_MAX];
+   uint32_t t = millis();
+@@ -287,6 +402,7 @@ static void decodeSlot(uint32_t slot)
+   for(int i = 0 ; i < n && i < LOG_MAX ; i++) { logBuf[i].m = found[i]; logBuf[i].slot = slot; }
+   logCount = keep + n > LOG_MAX ? LOG_MAX : keep + n;
+   lastDecoded = n;
++  inFt8 = inFt8 + n;
+   batchCount = n < LOG_MAX ? n : LOG_MAX;
+   batchSerial++;
+   lastDecodeMs = t;
+@@ -295,6 +411,17 @@ static void decodeSlot(uint32_t slot)
+ #endif
+   changes++;
+   xSemaphoreGive(lock);
++
++  // R10: PSK Reporter. Only slots cut by a real clock, and only if the band
++  // was not changed while this slot was being decoded; the time is when the
++  // transmissions began (the slot edge), the dial frequency that of the
++  // channel the slot was heard on
++  if(slotUsesClock && gen == generation && ft8ChannelKind(ch) < 2)
++  {
++    uint32_t t0 = (uint32_t)(((uint64_t)slot * (uint64_t)ft8.slotMs()) / 1000);
++    for(int i = 0 ; i < n ; i++)
++      pskAddDecode(found[i].text, found[i].snr, found[i].freq, ft8ChannelFreq(ch), ft8ChannelKind(ch), ch, t0);
++  }
+ }
+ 
+ static void work(void *)
+@@ -315,6 +442,13 @@ static void work(void *)
+ 
+     uint32_t written = audioFt8Written();
+ 
++    if(wantKind == 3)                                   // R11: WSPR has its own windows
++    {
++      wsprStep(&gen, &pos, &slot, written);
++      vTaskDelay(pdMS_TO_TICKS(40));
++      continue;
++    }
++
+     if(gen != generation && (ft8.kind() != wantKind || ft8.rate() != wantRate) && !ft8.begin(wantKind, wantRate))
+     {
+       // Out of memory switching protocol: try again shortly
+@@ -334,6 +468,7 @@ static void work(void *)
+       slot = now;
+       ft8.reset();
+       collecting = msInSlot < 500;
++      collectChannel = channel;
+       capEdge(now * slotMs, false);
+     }
+     else if(now != slot)
+@@ -344,12 +479,14 @@ static void work(void *)
+       if((int32_t)(edge - pos) < 0) edge = pos;
+       feed(&pos, edge);
+       bool decode = collecting;
++      int decChannel = collectChannel;        // R10
+       capEdge(now * slotMs, decode);
+       // Next slot starts at the edge
+       uint32_t heard = (uint32_t)slot;
+       slot = now;
+       collecting = true;
+-      if(decode) decodeSlot(heard);
++      collectChannel = channel;
++      if(decode) decodeSlot(heard, decChannel, gen);
+       ft8.reset();
+       // Audio of the new slot that came in while decoding
+       written = audioFt8Written();
+@@ -370,6 +507,8 @@ static void work(void *)
+ // input stays silent; that holds until the radio is switched off.
+ static bool ampNeeded = false;
+ static uint32_t openedAt = 0;
++static bool pskPause = false;               // R10: decoding paused while PSK Reporter spots are sent
++static uint32_t pskPauseAt = 0, pskPauseEnd = 0;
+ 
+ static void audioForFt8()
+ {
+@@ -397,16 +536,26 @@ static bool start()
+   if(!lock) lock = xSemaphoreCreateMutex();
+   if(!ring) ring = (int16_t *)heap_caps_malloc(RING_SAMPLES * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+   // R5: the channel Web Control asked for, else the one of the band in use
+-  int ch = wantChannel >= 0 ? wantChannel : ft8ChannelOfCurrent();
++  int ch = wantChannel >= 0 ? wantChannel : wsprMode ? ft8WsprChannelOfCurrent() : ft8ChannelOfCurrent();
+   wantChannel = -1;
+   if(ch >= 0) channel = ch;
++  // R11: each page keeps to its own channels
++  if((ft8ChannelKind(channel) == 3) != wsprMode)
++    for(int i = 0 ; i < ft8ChannelCount() ; i++) if((ft8ChannelKind(i) == 3) == wsprMode) { channel = i; break; }
+   wantKind = ft8ChannelKind(channel);
+   wantRate = decoderSampleRate();
+-  if(!ring || !ft8.begin(wantKind, wantRate))
++  if(!ring || !ft8.begin(wantKind == 3 ? 0 : wantKind, wantRate))
+   {
+     statusShow("FT8", "Not enough memory");
+     return(false);
+   }
++  if(wantKind == 3 && !wsprOpen(wantRate, wsprSpots))        // R11
++  {
++    statusShow("WSPR", "Not enough memory");
++    return(false);
++  }
++  wsprPauseWanted = false;
++  wsprWindowsSinceSend = 0;
+   if(!worker) xTaskCreatePinnedToCore(work, "ft8", 12288, nullptr, 1, &worker, 1);
+ 
+   ft8SaveRadio();
+@@ -426,7 +575,10 @@ static bool start()
+   emptySlots = 0;
+   haveDt = false;
+   netQuickTimeCheck();   // R6: fresh time before the page switches Wi-Fi off
++  pskNotice(slotUsesClock);   // R10: say if PSK Reporter will not get spots
+ 
++  pskPause = false;
++  pskBreak(false);
+   audioFt8Ring(ring, RING_SAMPLES, wantRate);
+   openedAt = millis();
+   generation++;
+@@ -440,6 +592,8 @@ static bool stopKeepHere = false;   // R6: closed because FM was chosen: stay th
+ static void stop()
+ {
+   running = false;
++  pskPause = false;
++  pskBreak(false);
+   audioFt8Ring(nullptr, 0);
+   if(cpuSaved && cpuSaved < 240) setCpuFrequencyMhz(cpuSaved);
+   cpuSaved = 0;
+@@ -452,6 +606,14 @@ int ft8SampleRate() { return(wantRate); }
+ 
+ void ft8PageOpen()
+ {
++  wsprMode = false;
++  currentCmd = CMD_FT8;
++}
++
++// R11: the same page on the WSPR channels
++void wsprPageOpen()
++{
++  wsprMode = true;
+   currentCmd = CMD_FT8;
+ }
+ 
+@@ -461,6 +623,15 @@ static void hopReset();
+ static void goChannel(int ch)
+ {
+   hopReset();
++  // R11: WSPR needs its buffers (about 0.6 MB of PSRAM, once)
++  if(ft8ChannelKind(ch) == 3 && !wsprOpen(wantRate, wsprSpots))
++  {
++    statusShow("WSPR", "Not enough memory");
++    return;
++  }
++  wsprPauseWanted = false;
++  wsprWindowsSinceSend = 0;
++  wsprMode = ft8ChannelKind(ch) == 3;
+   channel = ch;
+   int wasKind = wantKind;
+   wantKind = ft8ChannelKind(channel);
+@@ -483,7 +654,14 @@ void ft8Turn(int16_t enc)
+ {
+   if(!pageActive || !enc) return;
+   int n = ft8ChannelCount();
+-  goChannel((channel + (enc > 0 ? 1 : -1) + n) % n);
++  // R11: only the channels of this page (FT8, FT4 and FT2, or WSPR)
++  int ch = channel;
++  for(int i = 0 ; i < n ; i++)
++  {
++    ch = (ch + (enc > 0 ? 1 : -1) + n) % n;
++    if((ft8ChannelKind(ch) == 3) == wsprMode) break;
++  }
++  if(ch != channel) goChannel(ch);
+ }
+ 
+ // RESONIK R5: Web Control starts the page on a channel, or changes channel
+@@ -492,6 +670,7 @@ void ft8WebOpen(int ch)
+   if(ch < 0 || ch >= ft8ChannelCount()) return;
+   if(pageActive) { if(ch != channel) goChannel(ch); return; }
+   wantChannel = ch;
++  wsprMode = ft8ChannelKind(ch) == 3;
+   currentCmd = CMD_FT8;
+ }
+ 
+@@ -506,7 +685,7 @@ bool ft8WebBatch(uint32_t *seen, String &j)
+   xSemaphoreTake(lock, portMAX_DELAY);
+   *seen = batchSerial;
+   j = "{\"dec\":{\"m\":\"";
+-  j += wantKind == 2 ? "FT2" : wantKind ? "FT4" : "FT8";
++  j += wantKind == 3 ? "WSPR" : wantKind == 2 ? "FT2" : wantKind ? "FT4" : "FT8";
+   j += "\",\"k\":";
+   j += wantRate / 2000;
+   j += ",\"slot\":";
+@@ -588,7 +767,7 @@ static void hopReset() { hopSlots = 0; memset(hopCounts, 0, sizeof(hopCounts));
+ static bool hopTick()
+ {
+   static uint32_t seen = 0;
+-  if(!ft8HopIdx) { seen = batchSerial; return(false); }
++  if(!ft8HopIdx || wantKind == 3) { seen = batchSerial; return(false); }       // R11: WSPR windows are too long to judge a band by
+   if(seen == batchSerial) return(false);
+   seen = batchSerial;
+   int n = lastDecoded < 0 ? 0 : lastDecoded;
+@@ -644,6 +823,44 @@ bool ft8Tick()
+     return(true);
+   }
+ 
++  // R10: PSK Reporter "Live". Every ten minutes or so, decoding stops while
++  // Wi-Fi comes up (the sampler and Wi-Fi cannot run together), the spots
++  // are sent, Wi-Fi goes off again and decoding starts afresh. A few slots
++  // are lost each time.
++  // R11: on a WSPR channel the pause is a window given up (one in five, with
++  // spots waiting) to the WSPRnet send; the worker asks for it at a window edge
++  if(!pskPause && (wantKind == 3 ? (wsprPauseWanted && wsprNetBreakWanted()) : pskLiveWanted(slotUsesClock)))
++  {
++    pskPause = true;
++    pskPauseAt = millis();
++    running = false;
++    wsprPauseWanted = false;
++    wsprWindowsSinceSend = 0;
++    pskBreak(true);
++    return(true);
++  }
++  if(pskPause)
++  {
++    uint32_t el = millis() - pskPauseAt;
++    if(pskBreakActive())
++    {
++      // Wi-Fi is coming up, the send runs, Wi-Fi goes off (CwAudio.cpp)
++      // The WSPRnet send waits for the window just decoded and posts spot by spot, so it gets longer
++      const uint32_t limit = wantKind == 3 ? 175000 : 60000;
++      if(el > limit && !pskBreakDone()) { if(wantKind == 3) wsprNetBreakFailed(); else pskBreakFailed(); }   // No network: later
++      if(pskBreakDone() || el > limit) { pskBreak(false); pskPauseEnd = millis(); }
++      return(true);
++    }
++    // Over; the sampler runs again once Wi-Fi is off
++    if(!audioSampling() && millis() - pskPauseEnd < 30000) return(true);
++    pskPause = false;
++    openedAt = millis();                  // The level check below starts afresh
++    generation++;
++    running = true;
++    xTaskNotifyGive(worker);
++    return(true);
++  }
++
+   // R6: band hopping
+   if(hopTick()) return(true);
+ 
+@@ -661,7 +878,7 @@ bool ft8Tick()
+   }
+ 
+   // Silent input with the amplifier off: this board taps after it
+-  if(!ampNeeded && PIN_AMP_EN >= 0 && millis() - openedAt > 1500 && audioInputLevel() < 2)
++  if(!ampNeeded && !pskPause && PIN_AMP_EN >= 0 && millis() - openedAt > 1500 && audioInputLevel() < 2)
+   {
+     ampNeeded = true;
+     audioForFt8();
+@@ -742,7 +959,8 @@ void drawFt8Page()
+   struct timeval tv;
+   gettimeofday(&tv, nullptr);
+   const bool ft4 = wantKind != 0;
+-  const int slotMs = wantKind == 2 ? 3750 : ft4 ? 7500 : 15000;
++  const bool wspr = wantKind == 3;                   // R11
++  const int slotMs = wspr ? WSPR_WINDOW_MS : wantKind == 2 ? 3750 : ft4 ? 7500 : 15000;
+   int64_t ms = slotClockMs();
+   int msIn = (int)(ms % slotMs);
+   uint32_t slotNow = (uint32_t)(ms / slotMs);
+@@ -754,9 +972,9 @@ void drawFt8Page()
+   spr.setTextDatum(ML_DATUM);
+   spr.setTextColor(0xFFFF);
+   spr.setTextColor(ft4 ? FT_YELLOW : 0xFFFF);
+-  spr.drawString(wantKind == 2 ? "FT2" : ft4 ? "FT4" : "FT8", 10, 14, uiFont(false));
++  spr.drawString(wspr ? "WSPR" : wantKind == 2 ? "FT2" : ft4 ? "FT4" : "FT8", 10, 14, uiFont(false));
+   spr.setTextColor(FT_MUTED);
+-  spr.drawString(ft8ChannelName(channel), 48, 14, uiFont(true));
++  spr.drawString(ft8ChannelName(channel), wspr ? 58 : 48, 14, uiFont(true));
+   if(ft8HopIdx)
+   {
+     // R6: hopping between the bands that are open
+@@ -810,7 +1028,11 @@ void drawFt8Page()
+     int y = wy + WF_H - 1 - r;
+     for(int x = 0 ; x < WF_W ; x++) spr.drawPixel(x, y, wfColour(row[x]));
+   }
+-  // Frequency marks every 500 Hz
++  // Frequency marks every 500 Hz (WSPR: the 200 Hz band, a mark every 50 Hz)
++  if(wspr)
++    for(int hz = 1450 ; hz < 1600 ; hz += 50)
++      spr.drawFastVLine((hz - 1400) * WF_W / 200, wy, hz == 1500 ? 4 : 2, FT_MUTED);
++  else
+   for(int hz = 500 ; hz < Ft8Rx::F_MAX ; hz += 500)
+     spr.drawFastVLine(hzToX(hz), wy, hz % 1000 ? 2 : 4, FT_MUTED);
+ 
+@@ -833,7 +1055,8 @@ void drawFt8Page()
+     spr.setTextDatum(ML_DATUM);
+     spr.setTextColor(!fresh ? FT_MUTED : cq ? FT_GREEN : 0xFFFF);
+     spr.drawString(e.m.text, 86, y, font);
+-    if(cq && fresh) spr.fillCircle(hzToX(e.m.freq + 22), wy + 2, 2, FT_GREEN);
++    if(wspr && fresh) spr.fillCircle((e.m.freq - 1400) * WF_W / 200, wy + 2, 2, FT_GREEN);
++    else if(cq && fresh) spr.fillCircle(hzToX(e.m.freq + 22), wy + 2, 2, FT_GREEN);
+   }
+   int decoded = lastDecoded;
+   xSemaphoreGive(lock);
+@@ -841,9 +1064,11 @@ void drawFt8Page()
+   if(!shown)
+   {
+     const char *l1, *l2 = nullptr;
+-    snprintf(buf, sizeof(buf), "First slot in %d s", (slotMs - msIn + 999) / 1000);
+-    if(audioInputLevel() < 2) { l1 = "No audio on the decoder input"; l2 = "V4B board needed; unplug headphones"; }
++    snprintf(buf, sizeof(buf), wspr ? "First window in %d s" : "First slot in %d s", (slotMs - msIn + 999) / 1000);
++    if(wspr && !slotUsesClock) { l1 = "WSPR needs the clock"; l2 = "Join Wi-Fi once to set the time, then reopen"; }
++    else if(audioInputLevel() < 2) { l1 = "No audio on the decoder input"; l2 = "V4B board needed; unplug headphones"; }
+     else if(slotSync.state == Ft8Sync::SEARCH) { l1 = "Finding the slot timing"; l2 = slotUsesClock ? "Lining up with the stations heard" : "No clock: lining up with the stations heard"; }
++    else if(wspr && decoded < 0) { l1 = "Listening"; l2 = collecting ? "Decoding after this window (2 min)" : buf; }
+     else if(decoded < 0) { l1 = "Listening"; l2 = collecting ? "Decoding at the end of this slot" : buf; }
+     else { l1 = "Nothing decoded yet"; l2 = "Check the antenna, or try another band"; }
+     spr.setTextDatum(MC_DATUM);
+@@ -853,21 +1078,51 @@ void drawFt8Page()
+     if(l2) spr.drawString(l2, 160, ly + 50, font);
+   }
+ 
+-  // Footer: input level, last slot, controls
++  // Footer (R11): a down arrow and the messages decoded, an up arrow and the
++  // spots uploaded to PSK Reporter or WSPRnet, both since power on ("-": no
++  // upload set)
+   spr.drawFastHLine(0, 154, 320, FT_TRACK);
+   spr.setTextDatum(BL_DATUM);
+   spr.setTextColor(FT_MUTED);
+-  // "Spk" when the speaker had to stay on for the input to get audio
+-  if(decoded >= 0) snprintf(buf, sizeof(buf), "In %u%s  Last %d", audioInputLevel(), ampNeeded ? " Spk" : "", decoded);
+-  else snprintf(buf, sizeof(buf), "In %u%s", audioInputLevel(), ampNeeded ? " Spk" : "");
++  int fx = 6;
++  if(pskPause) { spr.drawString("Sending...", fx, 169, font); fx += spr.textWidth("Sending...", font); }
++  else
++  {
++    char nIn[12], nOut[12];
++    snprintf(nIn, sizeof(nIn), "%u", (unsigned)(wspr ? inWspr : inFt8));
++    if(wspr ? wsprNetIdx : pskRepIdx) snprintf(nOut, sizeof(nOut), "%u", (unsigned)(wspr ? wsprNetSentTotal() : pskSentTotal()));
++    else strcpy(nOut, "-");
++    // Down arrow: a stem and a head pointing down
++    spr.drawFastVLine(fx + 4, 160, 5, FT_MUTED);
++    spr.fillTriangle(fx, 164, fx + 8, 164, fx + 4, 168, FT_MUTED);
++    fx += 13;
++    spr.drawString(nIn, fx, 169, font);
++    fx += spr.textWidth(nIn, font) + 16;
++    // Up arrow
++    spr.drawFastVLine(fx + 4, 164, 5, FT_MUTED);
++    spr.fillTriangle(fx, 164, fx + 8, 164, fx + 4, 160, FT_MUTED);
++    fx += 13;
++    spr.drawString(nOut, fx, 169, font);
++    fx += spr.textWidth(nOut, font);
++  }
+ #ifdef RESONIK_DIAG
+   // Test builds: measured sample rate and lost-timing count
+-  snprintf(buf + strlen(buf), sizeof(buf) - strlen(buf), "  %lu Hz r%lu", (unsigned long)rateNow, (unsigned long)audioTimingRestarts());
+-#endif
+-  spr.drawString(buf, 6, 169, font);
+-  spr.setTextDatum(BR_DATUM);
+-#ifndef RESONIK_DIAG
+-  spr.drawString("Turn: band  Press: exit", 314, 169, font);
++  snprintf(buf, sizeof(buf), "  %lu Hz r%lu", (unsigned long)rateNow, (unsigned long)audioTimingRestarts());
++  spr.drawString(buf, fx, 169, font);
+ #endif
++  // The station: callsign and locator, as they go to PSK Reporter and WSPRnet
++  // (yellow when not set yet). Replaces the "Turn: band  Press: exit" hint, which
++  // left no room for them next to the counters.
++  {
++    const bool haveCall = pskCallValid(pskCallsign), haveLoc = locValid(qthLocator);
++    const char *cs = haveCall ? pskCallsign : "no call";
++    const char *ls = haveLoc ? qthLocator : "no locator";
++    spr.setTextDatum(BR_DATUM);
++    spr.setTextColor(haveLoc ? FT_MUTED : FT_YELLOW);
++    spr.drawString(ls, 314, 169, font);
++    int cx = 314 - spr.textWidth(ls, font) - 10;
++    spr.setTextColor(haveCall ? 0xFFFF : FT_YELLOW);
++    spr.drawString(cs, cx, 169, font);
++  }
+   spr.pushSprite(0, 0);
+ }
+diff --git a/ats-mini/Ft8.h b/ats-mini/Ft8.h
+index 2296897..1888dbe 100644
+--- a/ats-mini/Ft8.h
++++ b/ats-mini/Ft8.h
+@@ -8,6 +8,7 @@
+ 
+ bool ft8Tick();                 // From the main loop; true when the screen needs a redraw
+ void ft8PageOpen();
++void wsprPageOpen();            // R11: the same page on the WSPR channels
+ void ft8Turn(int16_t enc);      // Knob: next or previous FT8 band
+ void ft8Clear();                // Click: clear the list
+ void drawFt8Page();
+@@ -22,6 +23,7 @@ int ft8WebChannel();                           // R5: channel being decoded, -1
+ // In Menu.cpp: FT8 dial frequencies and the radio set-up around the page
+ int ft8ChannelCount();
+ int ft8ChannelOfCurrent();      // FT8 channel of the band in use, or -1
++int ft8WsprChannelOfCurrent();  // R11: WSPR channel of the band in use (20M if the band has none), or -1
+ void ft8SelectChannel(int ch);  // Band, USB 3.0k on the FT8 dial frequency
+ const char *ft8ChannelName(int ch);
+ bool ft8ChannelIsFt4(int ch);    // FT4 or FT2 (four tones)
+diff --git a/ats-mini/Makefile b/ats-mini/Makefile
+index 15bab01..7f6223d 100644
+--- a/ats-mini/Makefile
++++ b/ats-mini/Makefile
+@@ -21,7 +21,7 @@ OPTIONS = \
+ HEADERS = \
+ 	Parser.h ParserTypes.h ParserUtils.h ParserAdhoc.h ParserKenwood.h ParserFmDx.h \
+ 	Common.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
+-	Utils.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
++	Utils.h PskReporter.h WsprRx.h Wspr.h WsprNet.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
+ 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
+ 	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h Ota.h Web.h \
+ 	$(wildcard Page*.h)
+@@ -30,7 +30,7 @@ SRC = \
+ 	Parser.cpp ParserAdhoc.cpp ParserKenwood.cpp ParserFmDx.cpp \
+ 	$(INO) Utils.cpp Rotary.cpp Button.cpp Draw.cpp Menu.cpp Memories.cpp \
+ 	Station.cpp Battery.cpp Storage.cpp Themes.cpp Remote.cpp RemoteAdhoc.cpp RemoteKenwood.cpp RemoteFmDx.cpp Screenshot.cpp UsbMode.cpp \
+-	Network.cpp Web.cpp Patches.cpp Ota.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
++	Network.cpp PskReporter.cpp Wspr.cpp WsprNet.cpp Web.cpp Patches.cpp Ota.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
+ 	BlePeripheral.cpp BleUartPeripheral.cpp \
+ 	BleCentral.cpp BleHidCentral.cpp \
+ 	Layout-Default.cpp Layout-SMeter.cpp
+diff --git a/ats-mini/Menu.cpp b/ats-mini/Menu.cpp
+index a3cfac1..b9efd52 100644
+--- a/ats-mini/Menu.cpp
++++ b/ats-mini/Menu.cpp
+@@ -20,6 +20,8 @@
+ #include "UpdateNotice.h"
+ #include "FreqPad.h"
+ #include "Locator.h"
++#include "PskReporter.h"
++#include "WsprNet.h"
+ #include "OnAir.h"
+ #include "DigiPage.h"
+ #include "BandView.h"
+@@ -215,7 +217,11 @@ static const char *menu[] =
+ #define MENU_QTH          40  // RESONIK R6
+ #define MENU_AMP_CLASS    41  // Upstream v2.48
+ #define MENU_FT8HOP       42  // RESONIK R6
+-#define MENU_ABOUT        43
++#define MENU_PSKREP       43  // RESONIK R10
++#define MENU_CALLSIGN     44  // RESONIK R10
++#define MENU_WSPR         45  // RESONIK R11
++#define MENU_WSPRNET      46  // RESONIK R11
++#define MENU_ABOUT        47
+ // RESONIK R4: Wi-Fi mode, Wi-Fi Power and joining a network are one item,
+ // "Wi-Fi" (MENU_WIFIMODE), which opens the Wi-Fi page (WifiSetup.cpp)
+ 
+@@ -273,6 +279,10 @@ static const char *settings[] =
+   "Locator",
+   "Amp Class",
+   "FT8 Hop",
++  "PSK Report",
++  "Callsign",
++  "WSPR",
++  "WSPRnet",
+   "About",
+ };
+ 
+@@ -321,11 +331,15 @@ static const TileEntry tileMemory[] =
+ };
+ static const TileEntry tileHam[] =
+ {
++  // RESONIK R11: the digital modes first, in the order they are set up
++  { TI_HAM, TILE_SET | MENU_CALLSIGN }, { TI_GLOBE, TILE_SET | MENU_QTH },
++  { TI_FT8, TILE_SET | MENU_FT8 }, { TI_FT8, TILE_SET | MENU_WSPR },
++  { TI_NETWORK, TILE_SET | MENU_PSKREP }, { TI_NETWORK, TILE_SET | MENU_WSPRNET },
+   { TI_BANDPLAN, TILE_SET | MENU_BANDPLAN }, { TI_BEACON, MENU_BEACONS }, { TI_PROP, MENU_ONAIR },
+   { TI_FORK, TILE_SET | MENU_CALIBRATION }, { TI_CWDEC, TILE_SET | MENU_CWDEC },
+-  { TI_CWSTRIP, TILE_SET | MENU_CWSTRIP }, { TI_FT8, TILE_SET | MENU_FT8 }, { TI_SCANNER, TILE_SET | MENU_FT8HOP },
++  { TI_CWSTRIP, TILE_SET | MENU_CWSTRIP }, { TI_SCANNER, TILE_SET | MENU_FT8HOP },
+   { TI_LOG, TILE_SET | MENU_DIGI }, { TI_PERF, TILE_SET | MENU_DECAUDIO },
+-  { TI_DOWNLOAD, TILE_SET | MENU_LOADEIBI }, { TI_GLOBE, TILE_SET | MENU_QTH },
++  { TI_DOWNLOAD, TILE_SET | MENU_LOADEIBI },
+   { TI_GLOBE, TILE_SET | MENU_BPAREA }, { TI_PROP, TILE_SET | MENU_PROPAG },
+ };
+ static const TileEntry tileDisplay[] =
+@@ -2024,6 +2038,9 @@ static void clickSettings(int cmd, bool shortPress)
+     case MENU_BATTDISP:   currentCmd = CMD_BATTDISP;  break;
+     case MENU_DIGI:       digiPageOpen();             break;
+     case MENU_QTH:        locatorOpen();              break;
++    case MENU_CALLSIGN:   callsignOpen();             break;
++    case MENU_PSKREP:     currentCmd = CMD_PSKREP;    break;
++    case MENU_WSPRNET:    currentCmd = CMD_WSPRNET;   break;
+     case MENU_DECAUDIO:   currentCmd = CMD_DECAUDIO;  break;
+     case MENU_AMP_CLASS:  currentCmd = CMD_AMP_CLASS; break;
+     case MENU_FT8HOP:     currentCmd = CMD_FT8HOP;    break;
+@@ -2035,6 +2052,7 @@ static void clickSettings(int cmd, bool shortPress)
+     case MENU_LOGGER:     currentCmd = CMD_LOGGER;    break;
+     case MENU_CWDEC:      cwPageOpen();               break;
+     case MENU_FT8:        ft8PageOpen();              break;
++    case MENU_WSPR:       wsprPageOpen();             break;
+     case MENU_CWSTRIP:    currentCmd = CMD_CWSTRIP;   break;
+     case MENU_PROPAG:
+       // R6: fetched in the background; the page shows progress and errors
+@@ -2111,6 +2129,7 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
+     case CMD_UPDNOTICE:  updNoticeTurn(scrollDirection * enc); break;
+     case CMD_FREQPAD:    freqPadTurn(scrollDirection * enc); break;
+     case CMD_LOCATOR:    locatorTurn(scrollDirection * enc); break;
++    case CMD_CALLSIGN:   callsignTurn(scrollDirection * enc); break;
+     case CMD_ONAIR:      onAirTurn(scrollDirection * enc); break;
+     case CMD_BANDVIEW:   bandViewTurn(scrollDirection * enc); break;
+     case CMD_WIZARD:     wizardTurn(scrollDirection * enc); break;
+@@ -2128,6 +2147,12 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
+     case CMD_FT8HOP:
+       if(enc) { ft8HopIdx = !ft8HopIdx; prefsRequestSave(SAVE_SETTINGS); }
+       break;
++    case CMD_PSKREP:
++      if(enc) { pskRepIdx = (pskRepIdx + (enc > 0 ? 1 : 2)) % 3; prefsRequestSave(SAVE_SETTINGS); }
++      break;
++    case CMD_WSPRNET:
++      if(enc) { wsprNetIdx = (wsprNetIdx + (enc > 0 ? 1 : 2)) % 3; prefsRequestSave(SAVE_SETTINGS); }
++      break;
+     case CMD_BPAREA:
+       bandPlanArea = wrap_range(bandPlanArea, scrollDirection * enc, 0, BP_AREA_COUNT - 1);
+       if(bandPlanArea == BP_AREA_IRAN) statusShow("Iran (EP)", "No 160, 80 or 30 m");
+@@ -2206,6 +2231,7 @@ bool clickHandler(uint16_t cmd, bool shortPress)
+     case CMD_UPDNOTICE:  updNoticeClick(shortPress); break;
+     case CMD_FREQPAD:    freqPadClick(shortPress); break;
+     case CMD_LOCATOR:    locatorClick(shortPress); break;
++    case CMD_CALLSIGN:   callsignClick(shortPress); break;
+     case CMD_ONAIR:      onAirClick(shortPress); break;
+     case CMD_DIGI:       digiClick(shortPress); break;
+     case CMD_BANDVIEW:   bandViewClick(shortPress); break;
+@@ -3295,6 +3321,8 @@ void drawSideBar(uint16_t cmd, int x, int y, int sx)
+     case CMD_DECAUDIO:   drawOptionList(settings[MENU_DECAUDIO], decAudioDesc, 2, decAudioIdx, x, y, sx); break;
+     case CMD_AMP_CLASS:  drawOptionList(settings[MENU_AMP_CLASS], ampClassDesc, 2, ampClassD ? 1 : 0, x, y, sx); break;
+     case CMD_FT8HOP:     drawOptionList(settings[MENU_FT8HOP], ft8HopDesc, 2, ft8HopIdx, x, y, sx); break;
++    case CMD_PSKREP:     drawOptionList(settings[MENU_PSKREP], pskRepDesc, 3, pskRepIdx, x, y, sx); break;
++    case CMD_WSPRNET:    drawOptionList(settings[MENU_WSPRNET], wsprNetDesc, 3, wsprNetIdx, x, y, sx); break;
+     case CMD_BPAREA:     drawOptionList(settings[MENU_BPAREA], bandPlanAreaDesc, BP_AREA_COUNT, bandPlanArea, x, y, sx); break;
+     case CMD_KNOB:       drawOptionList(settings[MENU_KNOB], knobDesc, 2, encoderHalfStep ? 1 : 0, x, y, sx); break;
+     case CMD_FREQLOCK:   drawOptionList(settings[MENU_FREQLOCK], freqLockDesc, 2, freqLock, x, y, sx); break;
+@@ -3459,6 +3487,10 @@ static const struct { const char *band; uint32_t freq; uint8_t kind; } ft8Channe
+   { "160M", 1846000, 2 }, { "80M", 3581000, 2 }, { "40M", 7052000, 2 }, { "30M", 10144000, 2 },
+   { "20M", 14084000, 2 }, { "17M", 18108000, 2 }, { "15M", 21144000, 2 }, { "12M", 24923000, 2 },
+   { "10M", 28184000, 2 },
++  // WSPR (R11): the usual dial frequencies (USB), signals 1400..1600 Hz above them
++  { "160M", 1836600, 3 }, { "80M", 3568600, 3 }, { "40M", 7038600, 3 }, { "30M", 10138700, 3 },
++  { "20M", 14095600, 3 }, { "17M", 18104600, 3 }, { "15M", 21094600, 3 }, { "12M", 24924600, 3 },
++  { "10M", 28124600, 3 },
+ };
+ 
+ int ft8ChannelCount() { return(ITEM_COUNT(ft8Channels)); }
+@@ -3480,6 +3512,20 @@ int ft8ChannelOfCurrent()
+   return(-1);
+ }
+ 
++// RESONIK R11: the WSPR channel for the band in use, else the one on 20M, else the first
++int ft8WsprChannelOfCurrent()
++{
++  int fallback = -1, first = -1;
++  for(int i = 0 ; i < (int)ITEM_COUNT(ft8Channels) ; i++)
++  {
++    if(ft8Channels[i].kind != 3) continue;
++    if(first < 0) first = i;
++    if(!strcmp(ft8Channels[i].band, bands[bandIdx].bandName)) return(i);
++    if(!strcmp(ft8Channels[i].band, "20M")) fallback = i;
++  }
++  return(fallback >= 0 ? fallback : first);
++}
++
+ void ft8SelectChannel(int ch)
+ {
+   int idx = bandIndexOf(ft8Channels[ch].band);
+@@ -3601,6 +3647,8 @@ static const char *tileValueLabel(uint16_t cmd, int i)
+     case CMD_DECAUDIO:  return(decAudioDesc[i]);
+     case CMD_AMP_CLASS: return(ampClassDesc[i]);
+     case CMD_FT8HOP:    return(ft8HopDesc[i]);
++    case CMD_PSKREP:    return(pskRepDesc[i]);
++    case CMD_WSPRNET:   return(wsprNetDesc[i]);
+     case CMD_KNOB:      return(knobDesc[i]);
+     case CMD_FREQLOCK:  return(freqLockDesc[i]);
+     case CMD_WIFIPOWER: return(wifiPowerDesc[i]);
+@@ -3653,6 +3701,8 @@ static bool tileValueGet(uint16_t cmd, TileValue &v)
+     case CMD_DECAUDIO:  v.count = 2; v.idx = decAudioIdx; return(true);
+     case CMD_AMP_CLASS: v.count = 2; v.idx = ampClassD ? 1 : 0; return(true);
+     case CMD_FT8HOP:    v.count = 2; v.idx = ft8HopIdx; return(true);
++    case CMD_PSKREP:    v.count = 3; v.idx = pskRepIdx; return(true);
++    case CMD_WSPRNET:   v.count = 3; v.idx = wsprNetIdx; return(true);
+     case CMD_BPAREA:    v.count = BP_AREA_COUNT; v.idx = bandPlanArea; return(true);
+     case CMD_KNOB:      v.count = 2; v.idx = encoderHalfStep ? 1 : 0; return(true);
+     case CMD_FREQLOCK:  v.count = 2; v.idx = freqLock; return(true);
+@@ -3926,6 +3976,8 @@ void webMenuDef(String &j)
+   wjItem(j, CMD_CWSTRIP, "Receiver", "CW decoder strip", "b"); j += '}';
+   wjItem(j, CMD_AMP_CLASS, "Receiver", "Speaker amplifier. AB: cleanest sound. D: uses less current, may add noise on weak stations", "l"); j += ",\"o\":"; wjList(j, ampClassDesc, 2); j += '}';
+   wjItem(j, CMD_FT8HOP, "Receiver", "FT8/FT4 page: after two quiet minutes, go to the next band that is open now", "l"); j += ",\"o\":"; wjList(j, ft8HopDesc, 2); j += '}';
++  wjItem(j, CMD_PSKREP, "Receiver", "FT8/FT4 page: send the stations heard to PSK Reporter. Needs your callsign and locator on the radio, a clock, and Wi-Fi in a mode that connects. At exit: sent when the page is closed. Live: decoding pauses for a few slots about every ten minutes while the spots are sent", "l"); j += ",\"o\":"; wjList(j, pskRepDesc, 3); j += '}';
++  wjItem(j, CMD_WSPRNET, "Receiver", "WSPR channels of the FT8 page: send the stations heard to wsprnet.org. Needs your callsign and locator on the radio, a clock, and Wi-Fi in a mode that connects. At exit: sent when the page is closed. Live: one window in five is given up to Wi-Fi when spots are waiting", "l"); j += ",\"o\":"; wjList(j, wsprNetDesc, 3); j += '}';
+   wjItem(j, CMD_DECAUDIO, "Receiver", "Decoder audio for FT8, FT4 and Digital. 3 kHz: fast, leave it there. 6 kHz: twice the input and the work, slower page; only if decoding seems weak", "l"); j += ",\"o\":"; wjList(j, decAudioDesc, 2); j += '}';
+   wjItem(j, CMD_LOGGER, "Receiver", "Signal logger", "l"); j += ",\"o\":"; wjList(j, loggerDesc, LOG_CLEAR); j += '}';
+   // Display
+@@ -3989,6 +4041,8 @@ void webMenuVals(String &j)
+   kv(CMD_AMP_CLASS, ampClassD ? 1 : 0);
+   kv(CMD_DSP_PATCHES, dspPatchesIdx);
+   kv(CMD_FT8HOP, ft8HopIdx);
++  kv(CMD_PSKREP, pskRepIdx);
++  kv(CMD_WSPRNET, wsprNetIdx);
+   kv(CMD_EIBI_REFRESH, eibiRefreshIdx);   // R8: EiBi page settings
+   kv(CMD_EIBI_TIMES, eibiTimesIdx);
+   kv(CMD_EIBI_RANGE, eibiRangeIdx);
+@@ -4095,6 +4149,8 @@ bool webMenuSet(uint16_t cmd, int32_t v)
+       if(!patchesSelect(v)) { statusShow("Patch request busy", "Try again when finished"); return(false); }
+       break;
+     case CMD_FT8HOP:     if(v < 0 || v > 1) return(false); ft8HopIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
++    case CMD_PSKREP:     if(v < 0 || v > 2) return(false); pskRepIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
++    case CMD_WSPRNET:    if(v < 0 || v > 2) return(false); wsprNetIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_REFRESH: if(v < 0 || v >= EIBI_REFRESH_COUNT) return(false); eibiRefreshIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_TIMES:   if(v < 0 || v > 1) return(false); eibiTimesIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+     case CMD_EIBI_RANGE:   if(v < 0 || v > 1) return(false); eibiRangeIdx = v; prefsRequestSave(SAVE_SETTINGS); break;
+diff --git a/ats-mini/Menu.h b/ats-mini/Menu.h
+index dbfd3e5..105e3ca 100644
+--- a/ats-mini/Menu.h
++++ b/ats-mini/Menu.h
+@@ -81,6 +81,9 @@
+ #define CMD_EIBI_REFRESH 0x5500 // RESONIK R8: EiBi page settings (Web Control only;
+ #define CMD_EIBI_TIMES   0x5600 //   on the radio they are rows of the EiBi page)
+ #define CMD_EIBI_RANGE   0x5700
++#define CMD_PSKREP     0x5800 // RESONIK R10: PSK Reporter setting
++#define CMD_CALLSIGN   0x5900 // RESONIK R10: Callsign page
++#define CMD_WSPRNET    0x5A00 // RESONIK R11: WSPRnet setting
+ 
+ // RESONIK R5: setup wizard (Menu.cpp)
+ extern uint8_t wizardDone;
+diff --git a/ats-mini/Network.cpp b/ats-mini/Network.cpp
+index 9a4b9fb..91019c6 100644
+--- a/ats-mini/Network.cpp
++++ b/ats-mini/Network.cpp
+@@ -20,6 +20,8 @@
+ #include "Ota.h"
+ #include "UpdateNotice.h"
+ #include "CwAudio.h"
++#include "PskReporter.h"
++#include "WsprNet.h"
+ 
+ #define CONNECT_TIME  3000  // Time of inactivity to start connecting WiFi
+ #define WIFI_TOTAL_TIMEOUT  30000
+@@ -133,6 +135,8 @@ static char timeSyncDiag[48] = "";
+ #define NET_JOB_PROP 2
+ #define NET_JOB_REL  4   // RESONIK R5: new version notice
+ #define NET_JOB_NTP  8   // RESONIK R6: quick time check for the decoder pages
++#define NET_JOB_PSK  16  // RESONIK R10: spots for PSK Reporter
++#define NET_JOB_WSPR 32  // RESONIK R11: spots for wsprnet.org
+ static TaskHandle_t netJobTask = nullptr;
+ static std::atomic<uint8_t> netJobs{0};
+ static std::atomic<bool> netJobBusy{false};
+@@ -256,6 +260,8 @@ static void netJobWork(void *)
+         httpTimeResult = ok ? 1 : 0;
+       }
+       if(jobs & NET_JOB_NTP) quickNtpSync();
++      if(jobs & NET_JOB_PSK) pskSendJob();
++      if(jobs & NET_JOB_WSPR) wsprNetSendJob();
+       if(jobs & NET_JOB_PROP) propagationFetch();
+       if(jobs & NET_JOB_REL)
+       {
+@@ -345,6 +351,28 @@ void netRequestConnect()
+   connectRequested.store(true);
+ }
+ 
++// RESONIK R10: Sync Only switches Wi-Fi off as soon as the clock is set. Spots
++// waiting for PSK Reporter are sent first (the job is short; netStop() would
++// also wait for it), then the same message as before is shown.
++static const char *syncStopMsg = nullptr;
++static uint32_t syncStopAt = 0;
++
++static void syncFinished(const char *msg)
++{
++  uint8_t jobs = 0;
++  if(pskSendWanted()) jobs |= NET_JOB_PSK;
++  if(wsprNetSendWanted()) jobs |= NET_JOB_WSPR;
++  if(jobs && !netJobsBusy())
++  {
++    syncStopMsg = msg;
++    syncStopAt = millis();
++    netJobStart(jobs);
++    return;
++  }
++  netStop();
++  statusShow(msg);
++}
++
+ bool netTickTime()
+ {
+   bool changed = false;
+@@ -379,11 +407,7 @@ bool netTickTime()
+     // RESONIK: while online, also fetch propagation data (in the background;
+     // not in Sync mode, which switches Wi-Fi off right away)
+     if(netState == NetState::Online && activeNetMode != NET_SYNC) netJobStart(NET_JOB_PROP);
+-    if(netState == NetState::Online && activeNetMode == NET_SYNC)
+-    {
+-      netStop();
+-      statusShow("Time synchronized");
+-    }
++    if(netState == NetState::Online && activeNetMode == NET_SYNC) syncFinished("Time synchronized");
+   }
+ 
+   // Accept a completed connection before checking its overall timeout.
+@@ -468,6 +492,14 @@ bool netTickTime()
+ 
+     case NetState::Online:
+     {
++      // R10: Sync Only was waiting for the PSK Reporter send
++      if(syncStopMsg && (!netJobsBusy() || now - syncStopAt >= 110000))
++      {
++        const char *msg = syncStopMsg;
++        netStop();                       // Also clears syncStopMsg
++        statusShow(msg);
++        break;
++      }
+       // Result of a web time request made in the background
+       int8_t result = httpTimeResult.exchange(-1);
+       // R6: the Date header is cut to whole seconds, so on average the time
+@@ -480,11 +512,7 @@ bool netTickTime()
+         httpTimeTried = HTTP_TIME_TRIES;   // Done for this connection
+         changed = true;
+         if(activeNetMode != NET_SYNC) netJobStart(NET_JOB_PROP);
+-        if(activeNetMode == NET_SYNC)
+-        {
+-          netStop();
+-          statusShow("Time set from web");
+-        }
++        if(activeNetMode == NET_SYNC) syncFinished("Time set from web");
+         break;
+       }
+       // Retry: right after joining Wi-Fi, DNS and routing are sometimes not ready yet.
+@@ -503,7 +531,15 @@ bool netTickTime()
+       if(activeNetMode != NET_SYNC && !netJobBusy && clockAvailable() &&
+          !audioSampling() && updNoticeDue(now))
+         netJobStart(NET_JOB_REL);
+-      if(activeNetMode == NET_SYNC && now - attemptStarted >= NTP_TIMEOUT)
++      // R10: PSK Reporter spots, in the background. Not while the audio is
++      // being sampled (Web Control kept Wi-Fi on under a decoder page): as
++      // for the new version notice, it waits until that ends.
++      if(activeNetMode != NET_SYNC && !netJobBusy && !audioSampling())
++      {
++        if(pskSendWanted()) netJobStart(NET_JOB_PSK);
++        else if(wsprNetSendWanted()) netJobStart(NET_JOB_WSPR);     // R11
++      }
++      if(activeNetMode == NET_SYNC && !syncStopMsg && now - attemptStarted >= NTP_TIMEOUT)
+       {
+         netStop();
+         statusShow("Time sync failed", timeSyncDiag[0] ? timeSyncDiag : nullptr, 20000);
+@@ -552,6 +588,7 @@ void netStop()
+   // still waiting is dropped. Pages that pause Wi-Fi wait for netJobsBusy()
+   // to clear instead, so this only waits when the user switches Wi-Fi off.
+   netJobs = 0;
++  syncStopMsg = nullptr;
+   for(uint32_t t = millis(); netJobBusy && millis() - t < 15000; ) delay(20);
+ 
+   // Online owns the SNTP client, including while waiting for the first reply.
+diff --git a/ats-mini/PageControl.h b/ats-mini/PageControl.h
+index 4f851db..1b1ae5c 100644
+--- a/ats-mini/PageControl.h
++++ b/ats-mini/PageControl.h
+@@ -698,7 +698,7 @@ function dpStart(){const k=$('dpsel').value;if(!k)return;WFK='';dpMsg='';dpWait=
+  send(k==='f'||k==='4'||k==='2'?'!page 1 '+$('dpch').value:k==='c'?'!page 2 0':'!page 3 '+(+k.slice(1)+256*(dpNav()?(+$('dpch').value||0):Math.round((+$('dpch').value||0)/10))));dpDraw();
+  setTimeout(()=>{if(!(P&&P.dp)&&!dpMsg){dpMsg=ws&&ws.readyState===1?'No answer from the radio: press Start again':'Not connected to the radio';dpMsgT=Date.now();}dpDraw();},3000);}
+ function dpDraw(){const e=$('dpst');if(!e)return;const p=P&&P.dp||0,c=P&&P.dp?P.dc:-1,now=Date.now();let t='Not running',hot=false;
+- if(p===1)t=c>=0&&DL&&DL.ft[c]?(['FT8','FT4','FT2'][DL.ft[c][1]]||'FT8')+' on '+DL.ft[c][0]+' is running':'FT8 is starting\u2026';
++ if(p===1)t=c>=0&&DL&&DL.ft[c]?(['FT8','FT4','FT2','WSPR'][DL.ft[c][1]]||'FT8')+' on '+DL.ft[c][0]+' is running':'FT8 is starting\u2026';
+  else if(p===2)t='CW is running';
+  else if(p===3)t=c>=0&&DL&&DL.dg[c&255]?DL.dg[c&255]+(DL.nv&&DL.dg[c&255]==='NAVTEX'?' '+DL.nv[c>>8]:' on '+(P.f/1000).toFixed(2)+' kHz')+' is running':'Digital is starting\u2026';
+  else if(p===4)t='Band View is running';
+diff --git a/ats-mini/PskReporter.cpp b/ats-mini/PskReporter.cpp
+new file mode 100644
+index 0000000..35e6492
+--- /dev/null
++++ b/ats-mini/PskReporter.cpp
+@@ -0,0 +1,371 @@
++//
++// RESONIK R10: PSK Reporter.
++//
++// The FT8 page (Ft8.cpp) hands every decoded message to pskAddDecode(). The
++// sender of each is worked out (PskReporter.h), stations already reported
++// within the hour are dropped, and the rest wait in a queue in PSRAM with
++// the time their transmission began.
++//
++// The FT8 page switches Wi-Fi off while it runs (ADC2, which the decoder
++// samples, is shared with the Wi-Fi radio), so nothing can be sent while it
++// is open, unless Web Control keeps Wi-Fi on. The queue is sent when Wi-Fi is
++// back: Network.cpp starts pskSendJob() in the network job task once Wi-Fi is
++// connected and the clock is right (in Sync Only mode just before Wi-Fi goes
++// off again). Datagrams go out at most once in five minutes, plus a random
++// delay, as PSK Reporter asks, unless a datagram is full.
++//
++// Also here: the Callsign page (Menu -> Ham & SWL -> Callsign), a copy of
++// the Locator page's way of typing: turn to change the character in the box,
++// click for the next box, a blank box saves, a short press leaves.
++//
++#include "Common.h"
++#include "Themes.h"
++#include "Menu.h"
++#include "Draw.h"
++#include "Utils.h"
++#include "Storage.h"
++#include "Locator.h"
++#include "PskReporter.h"
++#include "TcpMode.h"
++
++#include <atomic>
++#include <mutex>
++#include <time.h>
++#include <esp_heap_caps.h>
++#include <esp_random.h>
++#include <WiFi.h>
++#include <WiFiUdp.h>
++
++#ifndef PSK_REPORTER_PORT
++#define PSK_REPORTER_PORT  4739      // 14739 is the test listener, see pskreporter.info/pskdev#testing
++#endif
++#define PSK_REPORTER_HOST  "report.pskreporter.info"
++
++#define PSK_QUEUE        300         // Spots waiting; when full, the oldest go
++#define PSK_SEEN         256         // Stations remembered for the hourly repeat check
++#define PSK_BATCH        48          // Spots read from the queue at a time
++#define PSK_MAX_AGE_S    7200        // Older spots are dropped, not sent
++#define PSK_INTERVAL_MS  300000      // Between datagrams: five minutes ...
++#define PSK_JITTER_MS    45000       // ... and up to this much more, never in step with the clock
++#define PSK_RETRY_MS     120000      // After a failure
++#define PSK_LIVE_MS      600000      // Live: between pauses of the decoder (each costs a few slots)
++#define PSK_TEMPLATES_MS 3600000     // Record format descriptors: first three datagrams, then hourly
++
++uint8_t pskRepIdx = 0;
++const char *const pskRepDesc[3] = { "Off", "At exit", "Live" };
++char pskCallsign[PSK_CALL_MAX + 1] = "";
++
++static PskSpot *queue = nullptr;     // Ring: oldest at qHead
++static PskSeen *seen = nullptr;
++static int qHead = 0;
++static std::atomic<int> qCount{0};
++static uint32_t qRemoved = 0;        // Spots ever taken off the front, so a send can tell what a drop-oldest did meanwhile
++static std::mutex qMutex;
++
++static std::atomic<bool> haveNext{false};
++static std::atomic<uint32_t> nextSendMs{0};
++static std::atomic<bool> breakActive{false};   // The FT8 page paused decoding for a send
++static std::atomic<bool> breakJobDone{false};
++static std::atomic<int> lastResult{0};        // >0 spots sent, <0 failed; the main loop reports and clears it
++
++// Network job task only
++static volatile uint32_t reportsSent = 0;
++static uint32_t datagramsSent = 0;
++static uint32_t lastTemplatesMs = 0;
++static uint32_t lastIp = 0;
++static uint32_t sessionId = 0;
++static uint16_t localPort = 0;
++
++bool pskReady()
++{
++  return(pskRepIdx && pskCallValid(pskCallsign) && locValid(qthLocator));
++}
++
++// The page opened: say so when spots cannot be reported
++void pskNotice(bool haveClock)
++{
++  if(!pskRepIdx) return;
++  if(!pskCallValid(pskCallsign)) statusShow("PSK Reporter", "Set your callsign first");
++  else if(!locValid(qthLocator)) statusShow("PSK Reporter", "Set your locator first");
++  else if(!haveClock) statusShow("PSK Reporter", "No clock: not reporting");
++}
++
++static bool allocate()
++{
++  if(queue && seen) return(true);
++  void *q = heap_caps_calloc(PSK_QUEUE, sizeof(PskSpot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++  void *s = heap_caps_calloc(PSK_SEEN, sizeof(PskSeen), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++  if(!q || !s) { heap_caps_free(q); heap_caps_free(s); return(false); }
++  queue = (PskSpot *)q;
++  seen = (PskSeen *)s;
++  return(true);
++}
++
++// From the FT8 worker, once for each message of a decoded slot. slotStart is
++// the UTC second the transmission began in (not when it was decoded: PSK
++// Reporter checks that the time falls in the slot).
++void pskAddDecode(const char *text, int snr, uint32_t audioHz, uint32_t dialHz, uint8_t kind, uint8_t channel, uint32_t slotStart)
++{
++  if(!pskReady() || kind > 1) return;          // FT2 is not a PSK Reporter mode
++  PskSpot s;
++  memset(&s, 0, sizeof(s));
++  if(!pskSender(text, s.call, s.grid)) return;
++  s.snr = snr < -128 ? -128 : snr > 127 ? 127 : (int8_t)snr;
++  s.kind = kind;
++  s.hz = dialHz + audioHz;
++  s.t = slotStart;
++
++  std::lock_guard<std::mutex> lock(qMutex);
++  if(!allocate()) return;
++  if(pskSeenBefore(seen, PSK_SEEN, pskKey(s.call, channel), slotStart)) return;
++  int n = qCount.load();
++  if(n == PSK_QUEUE) { qHead = (qHead + 1) % PSK_QUEUE; qRemoved++; n--; }      // Full: the oldest goes
++  queue[(qHead + n) % PSK_QUEUE] = s;
++  qCount.store(n + 1);
++}
++
++int pskPending() { return(qCount.load()); }
++
++static bool due()
++{
++  return(!haveNext.load() || (int32_t)(millis() - nextSendMs.load()) >= 0);
++}
++
++static void scheduleNext(uint32_t afterMs)
++{
++  nextSendMs.store(millis() + afterMs);
++  haveNext.store(true);
++}
++
++// Live: the FT8 page asks whether it is time to pause. Needs a Wi-Fi mode
++// that connects to a network, and Web Control / a TCP program not using the
++// radio (those keep Wi-Fi on and the page runs with it).
++bool pskLiveWanted(bool haveClock)
++{
++  return(pskRepIdx == 2 && haveClock && pskReady() && qCount.load() > 0 && due() &&
++         wifiModeIdx != NET_OFF && wifiModeIdx != NET_AP_ONLY && !webControlActive() && !tcpClientActive());
++}
++void pskBreak(bool on) { breakJobDone.store(false); breakActive.store(on); }
++bool pskBreakActive() { return(breakActive.load()); }
++bool pskBreakDone() { return(breakJobDone.load()); }
++void pskBreakFinished() { breakJobDone.store(true); }
++void pskBreakFailed() { scheduleNext(PSK_LIVE_MS); }          // No network: not again for ten minutes
++uint32_t pskSentTotal() { return(reportsSent); }
++
++// Network.cpp asks, with Wi-Fi up, whether a job should start
++bool pskSendWanted()
++{
++  return(pskReady() && qCount.load() > 0 && due() && clockAvailable());
++}
++
++// Copies up to n spots from the front of the queue, and says which spots
++// they are (qRemoved at the time)
++static int takeBatch(PskSpot *out, int n, uint32_t *firstId)
++{
++  std::lock_guard<std::mutex> lock(qMutex);
++  // Spots too old to be of use go first
++  uint32_t now = (uint32_t)time(nullptr);
++  while(qCount.load() > 0 && now - queue[qHead].t > PSK_MAX_AGE_S)
++  {
++    qHead = (qHead + 1) % PSK_QUEUE; qRemoved++; qCount.store(qCount.load() - 1);
++  }
++  int k = qCount.load() < n ? qCount.load() : n;
++  for(int i = 0 ; i < k ; i++) out[i] = queue[(qHead + i) % PSK_QUEUE];
++  *firstId = qRemoved;
++  return(k);
++}
++
++// Takes the sent spots off the queue, unless a full queue already dropped them
++static void doneBatch(uint32_t firstId, int used)
++{
++  std::lock_guard<std::mutex> lock(qMutex);
++  int32_t drop = (int32_t)(firstId + used - qRemoved);
++  if(drop > qCount.load()) drop = qCount.load();
++  if(drop > 0) { qHead = (qHead + drop) % PSK_QUEUE; qRemoved += drop; qCount.store(qCount.load() - drop); }
++}
++
++static void softwareName(char *s, size_t n)
++{
++  snprintf(s, n, "%s ats-mini v%d.%02d-r%d", FIRMWARE_BRAND, VER_APP / 100, VER_APP % 100, VER_RESONIK);
++}
++
++// In the network job task (core 0): sends what is waiting, a datagram at a time
++static void sendJob()
++{
++  if(!pskReady() || !clockAvailable() || getWiFiStatus() < 2 || WiFi.status() != WL_CONNECTED) return;
++
++  if(!sessionId)
++  {
++    sessionId = esp_random();
++    localPort = 49152 + esp_random() % 16384;       // The same source port for every datagram
++  }
++
++  IPAddress server;
++  if(!WiFi.hostByName(PSK_REPORTER_HOST, server))
++  {
++    lastResult.store(-1);
++    scheduleNext(PSK_RETRY_MS);
++    return;
++  }
++  WiFiUDP udp;
++  if(!udp.begin(localPort))
++  {
++    lastResult.store(-1);
++    scheduleNext(PSK_RETRY_MS);
++    return;
++  }
++
++  char software[48];
++  softwareName(software, sizeof(software));
++  uint8_t buf[PSK_DATAGRAM_MAX];
++  PskSpot batch[PSK_BATCH];
++  int total = 0;
++  bool failed = false;
++
++  for(int round = 0 ; round < 8 ; round++)
++  {
++    uint32_t firstId;
++    int n = takeBatch(batch, PSK_BATCH, &firstId);
++    if(!n) break;
++
++    // Descriptors in the first three datagrams, then once an hour, and again
++    // when the network address changed (a new connection may be seen by the
++    // server as a new sender)
++    uint32_t ip = (uint32_t)WiFi.localIP();
++    uint32_t nowMs = millis();
++    bool templates = datagramsSent < 3 || !lastTemplatesMs || nowMs - lastTemplatesMs >= PSK_TEMPLATES_MS || ip != lastIp;
++
++    size_t used = 0;
++    size_t len = pskBuildDatagram(buf, sizeof(buf), (uint32_t)time(nullptr), reportsSent, sessionId,
++                                  pskCallsign, qthLocator, software, templates, batch, n, &used);
++    if(!len || !used) { failed = true; break; }
++
++    if(!udp.beginPacket(server, PSK_REPORTER_PORT) || udp.write(buf, len) != len || !udp.endPacket())
++    {
++      failed = true;
++      break;
++    }
++    datagramsSent++;
++    reportsSent += used;
++    total += used;
++    if(templates) { lastTemplatesMs = nowMs ? nowMs : 1; lastIp = ip; }
++    doneBatch(firstId, (int)used);
++    if(qCount.load() > 0) delay(100);               // A full datagram: the next may follow at once
++  }
++  udp.stop();
++
++  if(total) lastResult.store(total);
++  else if(failed) lastResult.store(-1);
++  scheduleNext(failed && !total ? PSK_RETRY_MS : (pskRepIdx == 2 ? PSK_LIVE_MS : PSK_INTERVAL_MS) + esp_random() % PSK_JITTER_MS);
++}
++
++void pskSendJob()
++{
++  sendJob();
++  breakJobDone.store(true);            // Whatever came of it, a pause for it can end
++}
++
++// Main loop: a line when a send went (or did not)
++bool pskTick()
++{
++  int r = lastResult.exchange(0);
++  if(!r) return(false);
++  if(currentCmd != CMD_NONE) return(false);          // Not over a page the person is using
++  char line[24];
++  if(r > 0) snprintf(line, sizeof(line), "%d spot%s sent", r, r == 1 ? "" : "s");
++  else snprintf(line, sizeof(line), "Send failed, will retry");
++  statusShow("PSK Reporter", line);
++  return(true);
++}
++
++//
++// Callsign page
++//
++static char edit[PSK_CALL_MAX + 1];
++static int pos = 0;
++
++// Characters each box offers; ' ' is "the callsign ends here" (not in the first box)
++static const char *boxChars(int i)
++{
++  return(i ? " ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/" : "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789");
++}
++
++void callsignOpen()
++{
++  memset(edit, ' ', PSK_CALL_MAX);
++  edit[PSK_CALL_MAX] = 0;
++  if(pskCallsign[0]) memcpy(edit, pskCallsign, strlen(pskCallsign));
++  else edit[0] = 'A';                                 // A starting point to turn from
++  pos = 0;
++  currentCmd = CMD_CALLSIGN;
++}
++
++void callsignTurn(int enc)
++{
++  const char *set = boxChars(pos);
++  int n = strlen(set);
++  const char *p = strchr(set, edit[pos]);
++  int i = p ? p - set : 0;
++  i = ((i + enc) % n + n) % n;
++  edit[pos] = set[i];
++  // A blank ends the callsign: nothing stays after it
++  if(edit[pos] == ' ') memset(edit + pos, ' ', PSK_CALL_MAX - pos);
++}
++
++static void finish(bool save)
++{
++  if(save)
++  {
++    char s[PSK_CALL_MAX + 1];
++    memcpy(s, edit, PSK_CALL_MAX); s[PSK_CALL_MAX] = 0;
++    char *sp = strchr(s, ' ');
++    if(sp) *sp = 0;
++    if(!pskCallValid(s))
++    {
++      statusShow("Callsign", "Not a valid callsign");
++      return;                                         // Stay and let the person correct it
++    }
++    if(strcmp(pskCallsign, s)) { strcpy(pskCallsign, s); prefsRequestSave(SAVE_SETTINGS); }
++  }
++  currentCmd = CMD_NONE;
++}
++
++void callsignClick(bool shortPress)
++{
++  if(shortPress) { finish(false); return; }
++  // Next box; a blank box, or the last one, saves
++  if(edit[pos] == ' ' || pos + 1 >= PSK_CALL_MAX) { finish(true); return; }
++  pos++;
++}
++
++void drawCallsign()
++{
++  spr.fillSprite(TH.bg);
++  spr.fillRoundRect(4, 3, 312, 24, 6, TH.menu_bg);
++  spr.setTextDatum(ML_DATUM);
++  spr.setTextColor(TH.menu_hdr);
++  spr.drawString("Callsign", 12, 15, uiFont(false));
++  spr.setTextDatum(MR_DATUM);
++  spr.drawString(pskCallsign[0] ? pskCallsign : "not set", 308, 15, uiFont(true));
++
++  // Twelve boxes, the one being changed highlighted
++  const int bw = 24, gap = 2, x0 = (320 - PSK_CALL_MAX * bw - (PSK_CALL_MAX - 1) * gap) / 2, y0 = 44, bh = 40;
++  spr.setTextDatum(MC_DATUM);
++  for(int i = 0 ; i < PSK_CALL_MAX ; i++)
++  {
++    int x = x0 + i * (bw + gap);
++    bool sel = i == pos;
++    spr.fillRoundRect(x, y0, bw, bh, 4, sel ? TH.menu_hl_bg : TH.menu_bg);
++    spr.drawRoundRect(x, y0, bw, bh, 4, sel ? TH.menu_hl_text : TH.menu_border);
++    char c[2] = { edit[i] == ' ' ? '-' : edit[i], 0 };
++    spr.setTextColor(sel ? TH.menu_hl_text : (edit[i] == ' ' ? TH.text_muted : TH.text));
++    spr.drawString(c, x + bw / 2, y0 + bh / 2 + 1, &lgfx::fonts::FreeSansBold12pt7b);
++  }
++
++  spr.setTextColor(TH.text_muted);
++  spr.drawString("Sent to PSK Reporter as the receiver", 160, 108, uiFont(true));
++  spr.drawString(pos ? "Letter, digit, / or - to end" : "Letter or digit", 160, 128, uiFont(true));
++
++  spr.setTextDatum(BC_DATUM);
++  spr.drawString("Turn: change  Click: next/save  Press: cancel", 160, 169, uiFont(true));
++}
+diff --git a/ats-mini/PskReporter.h b/ats-mini/PskReporter.h
+new file mode 100644
+index 0000000..9d8190d
+--- /dev/null
++++ b/ats-mini/PskReporter.h
+@@ -0,0 +1,291 @@
++#ifndef PSKREPORTER_H
++#define PSKREPORTER_H
++
++// RESONIK R10: PSK Reporter. Spots of the stations the FT8 and FT4 page
++// decodes are sent to pskreporter.info, the way WSJT-X does it: IPFIX
++// datagrams (RFC 5101) to report.pskreporter.info, UDP port 4739. The format
++// is described at https://pskreporter.info/pskdev.html
++//
++// Pure helpers here (no Arduino, host tested): who sent a message, the
++// one-per-hour repeat check and the datagram builder. The queue, the sender
++// and the Callsign editor are in PskReporter.cpp.
++
++#include <stdint.h>
++#include <stddef.h>
++#include <string.h>
++#include <ctype.h>
++
++#define PSK_CALL_MAX       12     // Characters of a callsign, without the NUL
++#define PSK_DATAGRAM_MAX   1200   // Bytes of a datagram, well inside one Ethernet frame
++#define PSK_REPEAT_S       3600   // The same station on the same channel is reported once an hour
++
++typedef struct
++{
++  char call[PSK_CALL_MAX + 1];    // Callsign of the sender
++  char grid[5];                   // Its locator when the message had one, else ""
++  int8_t snr;                     // dB
++  uint8_t kind;                   // 0 FT8, 1 FT4
++  uint32_t hz;                    // Dial frequency plus audio frequency, Hz
++  uint32_t t;                     // When the transmission started, UTC seconds
++} PskSpot;
++
++// A callsign as PSK Reporter wants it: capitals, digits and '/', three to
++// twelve characters, at least one letter and one digit, no '/' at the ends
++static inline bool pskCallValid(const char *s)
++{
++  size_t n = strlen(s);
++  if(n < 3 || n > PSK_CALL_MAX) return(false);
++  bool letter = false, digit = false;
++  for(size_t i = 0 ; i < n ; i++)
++  {
++    char c = s[i];
++    if(c >= 'A' && c <= 'Z') letter = true;
++    else if(c >= '0' && c <= '9') digit = true;
++    else if(c != '/' || i == 0 || i == n - 1) return(false);
++  }
++  return(letter && digit);
++}
++
++// The four-character locator of a message ("FN42"); RR73 is not one
++static inline bool pskGridValid(const char *s)
++{
++  if(strlen(s) != 4) return(false);
++  if(s[0] < 'A' || s[0] > 'R' || s[1] < 'A' || s[1] > 'R') return(false);
++  if(s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9') return(false);
++  return(strcmp(s, "RR73") != 0);
++}
++
++// What may stand between CQ and the callsign: DX, two to four letters, or three digits
++static inline bool pskCqModifier(const char *s)
++{
++  size_t n = strlen(s);
++  if(n == 3 && isdigit((unsigned char)s[0]) && isdigit((unsigned char)s[1]) && isdigit((unsigned char)s[2])) return(true);
++  if(n < 2 || n > 4) return(false);
++  for(size_t i = 0 ; i < n ; i++) if(s[i] < 'A' || s[i] > 'Z') return(false);
++  return(true);
++}
++
++// Who sent a decoded message, and the locator it carries, the way WSJT-X
++// works it out for PSK Reporter:
++//   CQ [DX|NA|POTA|123] CALL [GRID]   the sender is CALL
++//   TO FROM [GRID|report|RR73|73]     the sender is FROM
++// Hashed callsigns (<...>) are not reported as senders. Returns false for
++// anything else (free text, telemetry, odd messages). call has room for
++// PSK_CALL_MAX + 1 characters, grid for 5; grid is "" when there is none.
++static inline bool pskSender(const char *text, char *call, char *grid)
++{
++  char tok[4][PSK_CALL_MAX + 3];
++  int n = 0;
++  const char *p = text;
++  while(n < 4)
++  {
++    while(*p == ' ') p++;
++    if(!*p) break;
++    size_t len = 0;
++    while(p[len] && p[len] != ' ') len++;
++    if(len >= sizeof(tok[0])) { strcpy(tok[n], "#"); }     // Too long for any callsign: never valid
++    else
++    {
++      for(size_t i = 0 ; i < len ; i++) tok[n][i] = toupper((unsigned char)p[i]);
++      tok[n][len] = 0;
++    }
++    n++;
++    p += len;
++  }
++  grid[0] = 0;
++  if(n < 2) return(false);
++
++  int ci;
++  if(!strcmp(tok[0], "CQ") || !strcmp(tok[0], "DE") || !strcmp(tok[0], "QRZ"))
++  {
++    if(pskCallValid(tok[1])) ci = 1;
++    else if(n > 2 && pskCqModifier(tok[1]) && pskCallValid(tok[2])) ci = 2;
++    else return(false);
++  }
++  else
++  {
++    // TO FROM: the first is a callsign or a hashed one, the second the sender
++    if(!(pskCallValid(tok[0]) || tok[0][0] == '<') || !pskCallValid(tok[1])) return(false);
++    ci = 1;
++  }
++  strcpy(call, tok[ci]);
++  if(ci + 1 < n && pskGridValid(tok[ci + 1])) strcpy(grid, tok[ci + 1]);
++  return(true);
++}
++
++//
++// Repeats: a station is reported once an hour per channel (a channel is one
++// band in one mode), as the PSK Reporter notes ask. A small table of hashes.
++//
++typedef struct { uint32_t key; uint32_t t; } PskSeen;
++
++static inline uint32_t pskKey(const char *call, uint8_t channel)
++{
++  uint32_t h = 2166136261u;
++  for( ; *call ; call++) { h ^= (uint8_t)*call; h *= 16777619u; }
++  h ^= channel; h *= 16777619u;
++  return(h ? h : 1);                    // 0 marks a free entry
++}
++
++// True if this was already reported less than an hour ago; otherwise it is
++// remembered (at time t) and false comes back
++static inline bool pskSeenBefore(PskSeen *tab, int n, uint32_t key, uint32_t t)
++{
++  for(int i = 0 ; i < n ; i++)
++    if(tab[i].key == key)
++    {
++      if(t - tab[i].t < PSK_REPEAT_S) return(true);
++      tab[i].t = t;
++      return(false);
++    }
++  int victim = 0;
++  for(int i = 0 ; i < n ; i++)
++  {
++    if(!tab[i].key) { victim = i; break; }
++    if(tab[i].t < tab[victim].t) victim = i;
++  }
++  tab[victim].key = key;
++  tab[victim].t = t;
++  return(false);
++}
++
++//
++// The datagram (https://pskreporter.info/pskdev.html, "Cookie Cutter"). All
++// numbers are big endian. Header, then (now and then) the two record format
++// descriptors, then the receiver record and the sender records, each padded
++// with zeros to a multiple of four bytes.
++//
++#define PSK_TEMPLATE_RX    0x9992     // Receiver: callsign, locator, decoding software
++#define PSK_TEMPLATE_TX    0x9996     // Sender: callsign, frequency, SNR, mode, source, locator, time
++
++static const uint8_t pskRxDescriptor[] =
++{
++  0x00, 0x03, 0x00, 0x24, 0x99, 0x92, 0x00, 0x03, 0x00, 0x01,
++  0x80, 0x02, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // receiverCallsign
++  0x80, 0x04, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // receiverLocator
++  0x80, 0x08, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // decodingSoftware
++  0x00, 0x00
++};
++
++static const uint8_t pskTxDescriptor[] =
++{
++  0x00, 0x02, 0x00, 0x3C, 0x99, 0x96, 0x00, 0x07,
++  0x80, 0x01, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // senderCallsign
++  0x80, 0x05, 0x00, 0x04, 0x00, 0x00, 0x76, 0x8F,     // frequency, 4 bytes
++  0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x76, 0x8F,     // sNR, 1 byte
++  0x80, 0x0A, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // mode
++  0x80, 0x0B, 0x00, 0x01, 0x00, 0x00, 0x76, 0x8F,     // informationSource, 1 byte
++  0x80, 0x03, 0xFF, 0xFF, 0x00, 0x00, 0x76, 0x8F,     // senderLocator
++  0x00, 0x96, 0x00, 0x04                              // flowStartSeconds, 4 bytes
++};
++
++static inline const char *pskModeName(uint8_t kind) { return(kind == 1 ? "FT4" : "FT8"); }
++
++static inline size_t pskStrSize(const char *s) { size_t n = strlen(s); return(1 + (n > 254 ? 254 : n)); }
++static inline size_t pskPad4(size_t n) { return((n + 3) & ~(size_t)3); }
++
++static inline void pskPut16(uint8_t *&p, uint16_t v) { *p++ = (uint8_t)(v >> 8); *p++ = (uint8_t)v; }
++static inline void pskPut32(uint8_t *&p, uint32_t v) { pskPut16(p, (uint16_t)(v >> 16)); pskPut16(p, (uint16_t)v); }
++static inline void pskPutStr(uint8_t *&p, const char *s)
++{
++  size_t n = strlen(s);
++  if(n > 254) n = 254;
++  *p++ = (uint8_t)n;
++  memcpy(p, s, n);
++  p += n;
++}
++
++static inline size_t pskSpotSize(const PskSpot &s)
++{
++  return(pskStrSize(s.call) + 4 + 1 + pskStrSize(pskModeName(s.kind)) + 1 + pskStrSize(s.grid) + 4);
++}
++
++// Builds one datagram into buf (cap bytes) holding as many of the n spots as
++// fit, in order. now is the time of sending, seq the number of reports sent
++// before this datagram, id the random number that stays the same for the
++// session. templates: put the record format descriptors in. Returns the
++// length, or 0 if not even one spot fits; *used is how many spots went in.
++static inline size_t pskBuildDatagram(uint8_t *buf, size_t cap, uint32_t now, uint32_t seq, uint32_t id,
++                                      const char *rxCall, const char *rxLoc, const char *software,
++                                      bool templates, const PskSpot *spots, size_t n, size_t *used)
++{
++  *used = 0;
++  size_t rxSize = pskPad4(4 + pskStrSize(rxCall) + pskStrSize(rxLoc) + pskStrSize(software));
++  size_t fixed = 16 + (templates ? sizeof(pskRxDescriptor) + sizeof(pskTxDescriptor) : 0) + rxSize + 4;
++  size_t body = 0, k = 0;
++  while(k < n && fixed + pskPad4(body + pskSpotSize(spots[k])) <= cap) body += pskSpotSize(spots[k++]);
++  if(!k) return(0);
++
++  uint8_t *p = buf;
++  pskPut16(p, 0x000A);                  // IPFIX version 10
++  pskPut16(p, 0);                       // Length, filled in below
++  pskPut32(p, now);
++  pskPut32(p, seq);
++  pskPut32(p, id);
++  if(templates)
++  {
++    memcpy(p, pskRxDescriptor, sizeof(pskRxDescriptor)); p += sizeof(pskRxDescriptor);
++    memcpy(p, pskTxDescriptor, sizeof(pskTxDescriptor)); p += sizeof(pskTxDescriptor);
++  }
++
++  uint8_t *rx = p;                      // Receiver record
++  pskPut16(p, PSK_TEMPLATE_RX);
++  pskPut16(p, (uint16_t)rxSize);
++  pskPutStr(p, rxCall);
++  pskPutStr(p, rxLoc);
++  pskPutStr(p, software);
++  while((size_t)(p - rx) < rxSize) *p++ = 0;
++
++  uint8_t *tx = p;                      // Sender records
++  pskPut16(p, PSK_TEMPLATE_TX);
++  pskPut16(p, (uint16_t)(4 + pskPad4(body)));
++  for(size_t i = 0 ; i < k ; i++)
++  {
++    pskPutStr(p, spots[i].call);
++    pskPut32(p, spots[i].hz);
++    *p++ = (uint8_t)spots[i].snr;
++    pskPutStr(p, pskModeName(spots[i].kind));
++    *p++ = 1;                           // Automatically extracted
++    pskPutStr(p, spots[i].grid);
++    pskPut32(p, spots[i].t);
++  }
++  while((size_t)(p - tx) < 4 + pskPad4(body)) *p++ = 0;
++
++  size_t len = (size_t)(p - buf);
++  buf[2] = (uint8_t)(len >> 8);
++  buf[3] = (uint8_t)len;
++  *used = k;
++  return(len);
++}
++
++//
++// Firmware side (PskReporter.cpp)
++//
++extern uint8_t pskRepIdx;                       // Setting: 0 Off, 1 At exit, 2 Live
++extern const char *const pskRepDesc[3];
++extern char pskCallsign[PSK_CALL_MAX + 1];      // "" (not set) or "EP2MHB"
++
++bool pskReady();                                // On, with a callsign and a locator
++void pskNotice(bool haveClock);                 // FT8 page opened: say if spots will not be reported
++void pskAddDecode(const char *text, int snr, uint32_t audioHz, uint32_t dialHz,
++                  uint8_t kind, uint8_t channel, uint32_t slotStart);   // From the FT8 worker
++// "Live": now and then the FT8 page stops decoding for as long as the send takes
++bool pskLiveWanted(bool haveClock);             // Time for a pause (and one is useful)
++void pskBreak(bool on);                         // The page started / ended a pause
++bool pskBreakActive();                          // CwAudio.cpp: bring Wi-Fi up for the pause
++bool pskBreakDone();                            // The send job has run
++void pskBreakFinished();                        // A send job made for a pause has run (WSPRnet too)
++void pskBreakFailed();                          // The pause ran out of time: try again later
++uint32_t pskSentTotal();                        // Spots sent since power on
++int pskPending();                               // Spots waiting to be sent
++bool pskSendWanted();                           // Spots waiting, the five minutes are up, Wi-Fi may be used
++void pskSendJob();                              // In the network job task: sends what is waiting
++bool pskTick();                                 // From the main loop: says how a send went
++
++// The Callsign editor page (as the Locator page)
++void callsignOpen();
++void callsignTurn(int enc);
++void callsignClick(bool shortPress);
++void drawCallsign();
++
++#endif // PSKREPORTER_H
+diff --git a/ats-mini/Storage.cpp b/ats-mini/Storage.cpp
+index ea7e5c9..904ac85 100644
+--- a/ats-mini/Storage.cpp
++++ b/ats-mini/Storage.cpp
+@@ -1,6 +1,8 @@
+ #include "Common.h"
+ #include "Storage.h"
+ #include "Locator.h"
++#include "PskReporter.h"
++#include "WsprNet.h"
+ #include "EIBI.h"
+ #include "Ft8.h"
+ #include "BandPlan.h"
+@@ -261,6 +263,9 @@ void prefsSave(uint32_t items)
+     prefs.putUChar("Wizard",      wizardDone);     // Setup wizard done (RESONIK R5)
+     prefs.putString("Qth",        qthLocator);     // My locator (RESONIK R6)
+     prefs.putUChar("Ft8Hop",      ft8HopIdx);      // FT8 Hop (RESONIK R6)
++    prefs.putUChar("PskRep",      pskRepIdx);      // PSK Reporter on/off (RESONIK R10)
++    prefs.putString("PskCall",    pskCallsign);    // My callsign (RESONIK R10)
++    prefs.putUChar("WsprNet",     wsprNetIdx);     // WSPRnet (RESONIK R11)
+     prefs.putUChar("EibiRef",     eibiRefreshIdx); // EiBi page: Refresh (RESONIK R8)
+     prefs.putUChar("EibiTim",     eibiTimesIdx);   // EiBi page: Times, 0 Local 1 UTC (RESONIK R8)
+     prefs.putUChar("EibiRng",     eibiRangeIdx);   // EiBi page: Range, 0 All LW-SW 1 Current band (RESONIK R8)
+@@ -389,6 +394,12 @@ bool prefsLoad(uint32_t items)
+       if(locValid(q.c_str())) { strncpy(qthLocator, q.c_str(), 6); qthLocator[6] = 0; }
+     }
+     ft8HopIdx      = prefs.getUChar("Ft8Hop", 0) ? 1 : 0;     // FT8 Hop (RESONIK R6)
++    pskRepIdx      = prefs.getUChar("PskRep", 0) > 2 ? 0 : prefs.getUChar("PskRep", 0);     // PSK Reporter (RESONIK R10)
++    wsprNetIdx     = prefs.getUChar("WsprNet", 0) > 2 ? 0 : prefs.getUChar("WsprNet", 0);   // WSPRnet (RESONIK R11)
++    {
++      String c = prefs.getString("PskCall", "");              // My callsign (RESONIK R10)
++      if(pskCallValid(c.c_str())) { strncpy(pskCallsign, c.c_str(), PSK_CALL_MAX); pskCallsign[PSK_CALL_MAX] = 0; }
++    }
+     eibiRefreshIdx = prefs.getUChar("EibiRef", 0) % EIBI_REFRESH_COUNT;   // RESONIK R8
+     eibiTimesIdx   = prefs.getUChar("EibiTim", 0) ? 1 : 0;                 // RESONIK R8
+     eibiRangeIdx   = prefs.getUChar("EibiRng", 0) ? 1 : 0;                 // RESONIK R8
+diff --git a/ats-mini/Wspr.cpp b/ats-mini/Wspr.cpp
+new file mode 100644
+index 0000000..c1adba4
+--- /dev/null
++++ b/ats-mini/Wspr.cpp
+@@ -0,0 +1,146 @@
++//
++// RESONIK R11: WSPR window collection and decoding task. See Wspr.h.
++//
++#include "Common.h"
++#include "Wspr.h"
++
++#include <new>
++#include <math.h>
++
++#include <esp_heap_caps.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++
++using namespace Wspr;
++
++static Cplx16 *buf[2] = { nullptr, nullptr };    // Baseband of two windows (PSRAM)
++static Work *work = nullptr;                      // Scratch of the decoder (PSRAM)
++static Decoder *decoder = nullptr;
++static FrontEnd *front = nullptr;
++static int cur = 0;                               // Buffer being collected
++static int count = 0;                             // Baseband samples in it
++static bool whole = false;                        // Collected from the very start of the window
++static int openedRate = 0;
++static WsprSpotFn onSpots = nullptr;
++
++static TaskHandle_t task = nullptr;
++static volatile bool busy = false;
++static volatile int jobBuf = -1;
++static uint32_t jobStart = 0, jobDial = 0;
++
++// Waterfall: an average of the power spectrum of the baseband every 3.3 s
++static int wfDone = 0;
++
++static void yieldToOthers() { vTaskDelay(1); }
++
++static void decodeTask(void *)
++{
++  static Spot spots[16];
++  for(;;)
++  {
++    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
++    int b = jobBuf;
++    if(b < 0 || !decoder || !work) { busy = false; continue; }
++    int n = decoder->decode(buf[b], work, spots, 16, 40, 60000, 2);
++    if(onSpots) onSpots(spots, n, jobStart, jobDial);
++    jobBuf = -1;
++    busy = false;
++  }
++}
++
++bool wsprOpen(int rate, WsprSpotFn fn)
++{
++  onSpots = fn;
++  if(buf[0] && openedRate == rate) return(true);
++  if(!buf[0])
++  {
++    buf[0] = (Cplx16 *)heap_caps_calloc(WIN, sizeof(Cplx16), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    buf[1] = (Cplx16 *)heap_caps_calloc(WIN, sizeof(Cplx16), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    work = (Work *)heap_caps_malloc(sizeof(Work), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    // The decoder and the filter are used in tight loops: internal RAM if there is room
++    void *d = heap_caps_malloc(sizeof(Decoder), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    if(!d) d = heap_caps_malloc(sizeof(Decoder), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    void *f = heap_caps_malloc(sizeof(FrontEnd), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
++    if(!f) f = heap_caps_malloc(sizeof(FrontEnd), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if(!buf[0] || !buf[1] || !work || !d || !f)
++    {
++      heap_caps_free(buf[0]); heap_caps_free(buf[1]); heap_caps_free(work); heap_caps_free(d); heap_caps_free(f);
++      buf[0] = buf[1] = nullptr; work = nullptr;
++      return(false);
++    }
++    decoder = new(d) Decoder();
++    decoder->fineRounds = 1;
++    decoder->yield = yieldToOthers;
++    front = new(f) FrontEnd();
++  }
++  front->init(rate);
++  openedRate = rate;
++  if(!task) xTaskCreatePinnedToCore(decodeTask, "wspr", 12288, nullptr, 1, &task, 1);
++  return(task != nullptr);
++}
++
++void wsprBegin(bool wholeWindow)
++{
++  if(!front) return;
++  front->reset();
++  count = 0;
++  whole = wholeWindow;
++  wfDone = 0;
++}
++
++void wsprFeed(const int16_t *s, uint32_t n)
++{
++  if(!front || !buf[cur] || count >= WIN) return;
++  count += front->feed(s, (int)n, buf[cur] + count, WIN - count);
++}
++
++void wsprWindowDone(uint32_t windowStart, uint32_t dialHz)
++{
++  if(!front || !buf[cur]) return;
++  bool ok = whole && count >= WIN - 8 && !busy;       // Complete, and the decoder free
++  if(ok)
++  {
++    jobBuf = cur;
++    jobStart = windowStart;
++    jobDial = dialHz;
++    busy = true;
++    cur ^= 1;
++    xTaskNotifyGive(task);
++  }
++  // A window that could not be decoded is simply collected over again
++}
++
++bool wsprBusy() { return(busy); }
++int wsprCollected() { return(count); }
++
++bool wsprWaterfallRow(uint8_t *row, int n)
++{
++  if(!decoder || !buf[cur]) return(false);
++  int due = count / 1250;                 // One row for every 3.3 s of baseband
++  if(due <= wfDone || count < 1250) return(false);
++  wfDone = due;
++  float acc[Work::BINS], one[Work::BINS];
++  for(int k = 0 ; k < Work::BINS ; k++) acc[k] = 0;
++  for(int a = 0 ; a < 4 ; a++)
++  {
++    int s = count - 256 - a * 300;
++    if(s < 0) break;
++    decoder->powerRow(buf[cur], s, one);
++    for(int k = 0 ; k < Work::BINS ; k++) acc[k] += one[k];
++  }
++  // 1400..1600 Hz is baseband -68.3 .. +68.3 bins; level against the median
++  float tmp[Work::BINS];
++  memcpy(tmp, acc, sizeof(tmp));
++  for(int i = 0 ; i <= Work::BINS / 2 ; i++)                // Partial sort for the median
++    for(int j = i + 1 ; j < Work::BINS ; j++) if(tmp[j] < tmp[i]) { float t = tmp[i]; tmp[i] = tmp[j]; tmp[j] = t; }
++  float med = tmp[Work::BINS / 2] + 1.0f;
++  for(int x = 0 ; x < n ; x++)
++  {
++    float bin = -68.3f + 136.6f * x / (n - 1);
++    int k = (int)lroundf(bin) + 72;
++    float db = 10.0f * log10f((acc[k] + 1.0f) / med);       // Over the noise
++    float v = (db + 3.0f) * (255.0f / 30.0f);               // -3 .. +27 dB
++    row[x] = (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v);
++  }
++  return(true);
++}
+diff --git a/ats-mini/Wspr.h b/ats-mini/Wspr.h
+new file mode 100644
+index 0000000..3fcb411
+--- /dev/null
++++ b/ats-mini/Wspr.h
+@@ -0,0 +1,22 @@
++#ifndef WSPR_H
++#define WSPR_H
++
++// RESONIK R11: WSPR on the FT8 page. The audio worker in Ft8.cpp feeds the
++// samples of each two minute window to wsprFeed(); at the end of a window it
++// is handed over to a decode task (it needs half a minute of computing) while
++// the next window is collected. Decoded spots come back through a callback.
++// The decoder itself is WsprRx.h.
++
++#include "WsprRx.h"
++
++typedef void (*WsprSpotFn)(const Wspr::Spot *spots, int n, uint32_t windowStart, uint32_t dialHz);
++
++bool wsprOpen(int rate, WsprSpotFn onSpots);     // Memory and the decode task; false if out of memory
++void wsprBegin(bool whole);                       // A window's collection starts (1 s before the even minute); whole: from its very start
++void wsprFeed(const int16_t *s, uint32_t n);      // Audio of the window, in order
++void wsprWindowDone(uint32_t windowStart, uint32_t dialHz);   // The window is over: decode it if it was collected whole
++bool wsprBusy();                                  // Decode running (or waiting to)
++int wsprCollected();                              // Baseband samples of the window so far
++bool wsprWaterfallRow(uint8_t *row, int n);       // A new waterfall row from the baseband (levels 0..255, n pixels over 1400..1600 Hz)
++
++#endif
+diff --git a/ats-mini/WsprNet.cpp b/ats-mini/WsprNet.cpp
+new file mode 100644
+index 0000000..1b6bcad
+--- /dev/null
++++ b/ats-mini/WsprNet.cpp
+@@ -0,0 +1,193 @@
++//
++// RESONIK R11: WSPR spots to wsprnet.org. The WSPR page hands every decoded
++// message over (wsprNetAdd), they wait in a queue in PSRAM and are posted
++// one by one, as WSJT-X does, when Wi-Fi is up: Network.cpp starts
++// wsprNetSendJob() in the network job task. Like the FT8 page the WSPR page
++// has Wi-Fi off while it decodes; "Live" makes it skip one window in five
++// (when spots are waiting) to bring Wi-Fi up for a send, see Ft8.cpp.
++//
++#include "Common.h"
++#include "Utils.h"
++#include "Menu.h"
++#include "Storage.h"
++#include "Locator.h"
++#include "PskReporter.h"
++#include "TcpMode.h"
++#include "WsprNet.h"
++#include "Wspr.h"
++
++#include <atomic>
++#include <mutex>
++#include <time.h>
++#include <esp_heap_caps.h>
++#include <WiFi.h>
++
++#define WSPRNET_HOST     "wsprnet.org"
++#define WSPRNET_PATH     "/post/"
++#define WSN_QUEUE        300          // Spots waiting; when full, the oldest go
++#define WSN_MAX_AGE_S    10800        // Older spots are dropped
++#define WSN_RETRY_MS     120000       // After a failure
++#define WSN_JOB_MAX_MS   100000       // A send job does not hold Wi-Fi longer than this
++
++uint8_t wsprNetIdx = 0;
++const char *const wsprNetDesc[3] = { "Off", "At exit", "Live" };
++
++static WsprSpot *queue = nullptr;     // Ring: oldest at qHead
++static int qHead = 0;
++static std::atomic<int> qCount{0};
++static uint32_t qRemoved = 0;
++static std::mutex qMutex;
++
++static std::atomic<bool> haveRetry{false};
++static std::atomic<uint32_t> retryAtMs{0};
++static std::atomic<int> lastResult{0};
++static volatile uint32_t sentTotal = 0;
++
++bool wsprNetReady()
++{
++  return(wsprNetIdx && pskCallValid(pskCallsign) && locValid(qthLocator));
++}
++
++// The receiver's dial frequency of each spot (the form's rqrg), kept beside
++// the queue
++static uint32_t *dials = nullptr;
++
++void wsprNetAdd(const char *call, const char *grid, int dbm, int drift, int snr, float dt, float audioHz,
++                uint32_t windowStart, uint32_t dialHz)
++{
++  if(!wsprNetReady()) return;
++  std::lock_guard<std::mutex> lock(qMutex);
++  if(!queue)
++  {
++    queue = (WsprSpot *)heap_caps_calloc(WSN_QUEUE, sizeof(WsprSpot), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    dials = (uint32_t *)heap_caps_calloc(WSN_QUEUE, sizeof(uint32_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
++    if(!queue || !dials) { heap_caps_free(queue); heap_caps_free(dials); queue = nullptr; dials = nullptr; return; }
++  }
++  WsprSpot s;
++  memset(&s, 0, sizeof(s));
++  strncpy(s.call, call, sizeof(s.call) - 1);
++  strncpy(s.grid, grid, sizeof(s.grid) - 1);
++  s.dbm = (int8_t)dbm;
++  s.drift = (int8_t)drift;
++  s.snr = (int16_t)snr;
++  s.dt = (int16_t)lroundf(dt * 10.0f);
++  s.hz = dialHz + (uint32_t)lroundf(audioHz);
++  s.t = windowStart;
++  int n = qCount.load();
++  if(n == WSN_QUEUE) { qHead = (qHead + 1) % WSN_QUEUE; qRemoved++; n--; }
++  int at = (qHead + n) % WSN_QUEUE;
++  queue[at] = s;
++  dials[at] = dialHz;
++  qCount.store(n + 1);
++}
++
++int wsprNetPending() { return(qCount.load()); }
++uint32_t wsprNetSentTotal() { return(sentTotal); }
++
++static bool retryOk()
++{
++  return(!haveRetry.load() || (int32_t)(millis() - retryAtMs.load()) >= 0);
++}
++
++bool wsprNetSendWanted()
++{
++  return(wsprNetReady() && qCount.load() > 0 && retryOk() && clockAvailable());
++}
++
++// Live: is it worth skipping a window for a send?
++bool wsprNetBreakWanted()
++{
++  return(wsprNetIdx == 2 && wsprNetReady() && qCount.load() > 0 && retryOk() && clockAvailable() &&
++         wifiModeIdx != NET_OFF && wifiModeIdx != NET_AP_ONLY && !webControlActive() && !tcpClientActive());
++}
++
++void wsprNetBreakFailed()
++{
++  retryAtMs.store(millis() + 10 * WSN_RETRY_MS);      // Twenty minutes
++  haveRetry.store(true);
++}
++
++// One spot: false if it did not go
++static bool postSpot(const WsprSpot &s, uint32_t dialHz)
++{
++  char body[400], head[200];
++  char version[24];
++  snprintf(version, sizeof(version), "%s-%d.%02d-r%d", FIRMWARE_BRAND, VER_APP / 100, VER_APP % 100, VER_RESONIK);
++  size_t n = wsprNetBody(body, sizeof(body), s, pskCallsign, qthLocator, dialHz, version);
++  if(!n) return(true);                                // Cannot be built: drop it rather than get stuck
++  WiFiClient client;
++  client.setTimeout(6);
++  if(!client.connect(WSPRNET_HOST, 80, 6000)) return(false);
++  int hl = snprintf(head, sizeof(head),
++    "POST " WSPRNET_PATH " HTTP/1.1\r\nHost: " WSPRNET_HOST "\r\nUser-Agent: %s\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: %u\r\nConnection: close\r\n\r\n",
++    version, (unsigned)n);
++  client.write((const uint8_t *)head, hl);
++  client.write((const uint8_t *)body, n);
++  // The status line
++  uint32_t t0 = millis();
++  String line;
++  while(client.connected() && millis() - t0 < 6000)
++  {
++    if(client.available()) { line = client.readStringUntil('\n'); break; }
++    delay(10);
++  }
++  if(!line.length() && client.available()) line = client.readStringUntil('\n');
++  client.stop();
++  return(line.startsWith("HTTP/1.") && line.indexOf(" 200") > 0);
++}
++
++// In the network job task (core 0)
++void wsprNetSendJob()
++{
++  // Spots of the window that was decoded last may not be in the queue yet
++  for(int i = 0 ; i < 140 && wsprBusy() ; i++) delay(500);
++
++  if(wsprNetReady() && clockAvailable() && getWiFiStatus() >= 2 && WiFi.status() == WL_CONNECTED)
++  {
++    uint32_t start = millis();
++    int sent = 0, fails = 0;
++    while(millis() - start < WSN_JOB_MAX_MS)
++    {
++      WsprSpot s;
++      uint32_t dial, firstId;
++      {
++        std::lock_guard<std::mutex> lock(qMutex);
++        uint32_t now = (uint32_t)time(nullptr);
++        while(qCount.load() > 0 && now - queue[qHead].t > WSN_MAX_AGE_S)
++        {
++          qHead = (qHead + 1) % WSN_QUEUE; qRemoved++; qCount.store(qCount.load() - 1);
++        }
++        if(qCount.load() == 0) break;
++        s = queue[qHead];
++        dial = dials[qHead];
++        firstId = qRemoved;
++      }
++      if(postSpot(s, dial))
++      {
++        std::lock_guard<std::mutex> lock(qMutex);
++        if(qRemoved == firstId && qCount.load() > 0) { qHead = (qHead + 1) % WSN_QUEUE; qRemoved++; qCount.store(qCount.load() - 1); }
++        sent++;
++        fails = 0;
++      }
++      else if(++fails >= 3) break;
++      delay(200);                                      // As WSJT-X does between spots
++    }
++    sentTotal = sentTotal + sent;
++    if(sent) lastResult.store(sent);
++    else if(fails) lastResult.store(-1);
++    if(fails) { retryAtMs.store(millis() + WSN_RETRY_MS); haveRetry.store(true); }
++  }
++  pskBreakFinished();                                  // A pause made for this send can end
++}
++
++bool wsprNetTick()
++{
++  int r = lastResult.exchange(0);
++  if(!r) return(false);
++  if(currentCmd != CMD_NONE) return(false);
++  char line[28];
++  if(r > 0) snprintf(line, sizeof(line), "%d spot%s sent", r, r == 1 ? "" : "s");
++  else snprintf(line, sizeof(line), "Send failed, will retry");
++  statusShow("WSPRnet", line);
++  return(true);
++}
+diff --git a/ats-mini/WsprNet.h b/ats-mini/WsprNet.h
+new file mode 100644
+index 0000000..b8bbce3
+--- /dev/null
++++ b/ats-mini/WsprNet.h
+@@ -0,0 +1,78 @@
++#ifndef WSPRNET_H
++#define WSPRNET_H
++
++// RESONIK R11: spots of the WSPR page to wsprnet.org, as WSJT-X does it: one
++// HTTP POST of a web form to http://wsprnet.org/post/ for every spot.
++//
++// The request builder is a pure function (host tested); the queue, the sender
++// job and the setting are in WsprNet.cpp.
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdio.h>
++#include <string.h>
++#include <time.h>
++
++typedef struct
++{
++  char call[7];         // Sender
++  char grid[5];
++  int8_t dbm;
++  int8_t drift;         // Hz over the transmission
++  int16_t snr;          // dB in 2500 Hz
++  int16_t dt;           // Tenths of a second
++  uint32_t hz;          // Dial frequency plus audio frequency, Hz
++  uint32_t t;           // Start of the two minute window, UTC seconds
++} WsprSpot;
++
++// The body of the form for one spot. Fields as WSJT-X sends them: the
++// receiver's dial frequency and the sender's frequency in MHz with six
++// decimals, the date as yymmdd and the time as hhmm of the window start, mode
++// 2 for WSPR-2. Returns the length (0 if cap is too small).
++static inline size_t wsprNetBody(char *out, size_t cap, const WsprSpot &s, const char *rcall, const char *rgrid,
++                                 uint32_t dialHz, const char *version)
++{
++  time_t t = (time_t)s.t;
++  struct tm tm;
++  gmtime_r(&t, &tm);
++  int n = snprintf(out, cap,
++    "function=wspr&date=%02d%02d%02d&time=%02d%02d&sig=%d&dt=%d.%d&drift=%d&tqrg=%u.%06u&tcall=%s&tgrid=%s&dbm=%d&version=%s&rcall=%s&rgrid=%s&rqrg=%u.%06u&mode=2",
++    tm.tm_year % 100, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min,
++    (int)s.snr,
++    s.dt < 0 ? 0 : s.dt / 10, s.dt < 0 ? 0 : s.dt % 10,                      // Overwritten below for negative values
++    (int)s.drift, (unsigned)(s.hz / 1000000u), (unsigned)(s.hz % 1000000u),
++    s.call, s.grid, (int)s.dbm, version, rcall, rgrid,
++    (unsigned)(dialHz / 1000000u), (unsigned)(dialHz % 1000000u));
++  if(n <= 0 || (size_t)n >= cap) return(0);
++  if(s.dt < 0)
++  {
++    // Negative DT: "-0.8" (the format above cannot write the sign of -0.x)
++    char dtbuf[16];
++    snprintf(dtbuf, sizeof(dtbuf), "-%d.%d", (-s.dt) / 10, (-s.dt) % 10);
++    char *p = strstr(out, "&dt=");
++    char *e = p ? strchr(p + 1, '&') : nullptr;
++    if(!p || !e) return(0);
++    char tail[320];
++    snprintf(tail, sizeof(tail), "%s", e);
++    n = snprintf(p, cap - (p - out), "&dt=%s%s", dtbuf, tail);
++    if(n <= 0 || (size_t)n >= cap - (p - out)) return(0);
++    return(strlen(out));
++  }
++  return((size_t)n);
++}
++
++extern uint8_t wsprNetIdx;                       // Setting: 0 Off, 1 At exit, 2 Live
++extern const char *const wsprNetDesc[3];
++
++bool wsprNetReady();                             // On, with a callsign and a locator
++void wsprNetAdd(const char *call, const char *grid, int dbm, int drift, int snr, float dt, float audioHz,
++                uint32_t windowStart, uint32_t dialHz);   // From the WSPR decode task
++int wsprNetPending();
++uint32_t wsprNetSentTotal();
++bool wsprNetSendWanted();                        // Spots waiting, Wi-Fi may be used for them
++bool wsprNetBreakWanted();                       // Live: worth pausing for a send
++void wsprNetBreakFailed();                       // The pause found no network: try later
++void wsprNetSendJob();                           // In the network job task
++bool wsprNetTick();                              // From the main loop: says how a send went
++
++#endif // WSPRNET_H
+diff --git a/ats-mini/WsprRx.h b/ats-mini/WsprRx.h
+new file mode 100644
+index 0000000..4aac280
+--- /dev/null
++++ b/ats-mini/WsprRx.h
+@@ -0,0 +1,810 @@
++#ifndef WSPRRX_H
++#define WSPRRX_H
++
++// RESONIK R11: WSPR receiver. Written for this firmware from the published
++// protocol description (WSPR-2: 4-FSK, 1.4648 baud, 162 symbols, a rate 1/2
++// constraint length 32 convolutional code, 50 bit message); no code of other
++// WSPR decoders is used. Pure C++, no Arduino calls, so it is tested on a
++// computer against recordings and simulated signals.
++//
++//   FrontEnd   audio (6 or 12 kHz) -> complex baseband at 375 Hz, 1500 Hz at 0
++//   Decoder    one 120 s window of baseband -> messages
++//
++// A window: the buffer starts 1 s before the even minute and holds 120 s
++// (45000 samples), so a transmission (it starts 1 s into the minute) begins at
++// sample 750 give or take the clock error.
++
++#include <stdint.h>
++#include <string.h>
++#include <math.h>
++#include <stdlib.h>
++#ifdef WSPR_DEBUG
++#include <stdio.h>
++#endif
++
++namespace Wspr
++{
++  static const int   FS      = 375;       // Baseband rate: 256 samples per symbol
++  static const int   SYM     = 256;
++  static const int   NSYM    = 162;
++  static const int   NBITS   = 81;        // 50 message bits and 31 tail bits
++  static const int   WIN     = 45000;     // Samples in a window buffer (120 s)
++  static const int   NOMINAL = 750;       // Where a transmission begins at DT 0
++  static const int   SPAN    = NSYM * SYM;  // 41472 samples, 110.6 s
++  static const float DF      = 375.0f / 256.0f;   // Tone spacing and bin width, Hz
++
++  struct Cplx16 { int16_t i, q; };
++
++  // The sync vector: bit 0 of each channel symbol (tone = sync + 2 * data)
++  static const uint8_t SYNC[NSYM] =
++  {
++    1,1,0,0,0,0,0,0,1,0,0,0,1,1,1,0,0,0,1,0,0,1,0,1,1,1,1,0,0,0,0,0,0,0,1,0,0,1,0,1,
++    0,0,0,0,0,0,1,0,1,1,0,0,1,1,0,1,0,0,0,1,1,0,1,0,0,0,0,1,1,0,1,0,1,0,1,0,1,0,0,1,
++    0,0,1,0,1,1,0,0,0,1,1,0,1,0,1,0,0,0,1,0,0,0,0,0,1,0,0,1,0,0,1,1,1,0,1,1,0,0,1,1,
++    0,1,0,0,0,1,1,1,0,0,0,0,0,1,0,1,0,0,1,1,0,0,0,0,0,0,0,1,1,0,1,0,1,1,0,0,0,1,1,0,
++    0,0
++  };
++
++  // Sync correlation weights: +1 / -1 for sync 1 / 0 with the mean taken out,
++  // so a steady carrier (equal power in every symbol) correlates to zero
++  struct SyncWeights
++  {
++    float w[NSYM];
++    SyncWeights()
++    {
++      float mean = 0;
++      for(int i = 0 ; i < NSYM ; i++) mean += SYNC[i] ? 1.0f : -1.0f;
++      mean /= NSYM;
++      for(int i = 0 ; i < NSYM ; i++) w[i] = (SYNC[i] ? 1.0f : -1.0f) - mean;
++    }
++  };
++  static const SyncWeights SW;
++
++  static const uint32_t POLY1 = 0xF2D05351u, POLY2 = 0xE4613C47u;
++
++  static inline int parity32(uint32_t x) { x ^= x >> 16; x ^= x >> 8; x ^= x >> 4; x ^= x >> 2; x ^= x >> 1; return(x & 1); }
++  static inline int bitrev8(int i) { int r = 0; for(int b = 0 ; b < 8 ; b++) if(i & (1 << b)) r |= 1 << (7 - b); return(r); }
++
++  // Message bits (50 + 31 zeros) -> the 162 channel symbols 0..3
++  static inline void encode(const uint8_t *bits81, uint8_t *tones)
++  {
++    uint8_t c[NSYM];
++    uint32_t reg = 0;
++    for(int i = 0 ; i < NBITS ; i++)
++    {
++      reg = (reg << 1) | bits81[i];
++      c[2 * i] = parity32(reg & POLY1);
++      c[2 * i + 1] = parity32(reg & POLY2);
++    }
++    int p = 0;
++    for(int i = 0 ; i < 256 ; i++)
++    {
++      int j = bitrev8(i);
++      if(j < NSYM) { tones[j] = SYNC[j] + 2 * c[p]; p++; }
++    }
++  }
++
++  //
++  // Messages (type 1: callsign, 4 character locator, power)
++  //
++  static inline int charVal(char c) { return(c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'Z' ? c - 'A' + 10 : 36); }
++
++  // For the tests and for knowing what a message looks like on the air
++  static inline bool pack(const char *call, const char *grid, int dbm, uint8_t *bits81)
++  {
++    char c[7] = "      ";
++    size_t n = strlen(call);
++    if(n < 3 || n > 6) return(false);
++    if(call[2] >= '0' && call[2] <= '9') memcpy(c, call, n);
++    else if(call[1] >= '0' && call[1] <= '9') memcpy(c + 1, call, n);
++    else return(false);
++    uint32_t a = charVal(c[0]);
++    a = a * 36 + charVal(c[1]);
++    a = a * 10 + charVal(c[2]);
++    for(int k = 3 ; k < 6 ; k++) a = a * 27 + (c[k] == ' ' ? 26 : c[k] - 'A');
++    uint32_t g = (179 - 10 * (grid[0] - 'A') - (grid[2] - '0')) * 180 + 10 * (grid[1] - 'A') + (grid[3] - '0');
++    uint32_t m = g * 128 + dbm + 64;
++    for(int i = 0 ; i < 28 ; i++) bits81[i] = (a >> (27 - i)) & 1;
++    for(int i = 0 ; i < 22 ; i++) bits81[28 + i] = (m >> (21 - i)) & 1;
++    memset(bits81 + 50, 0, 31);
++    return(true);
++  }
++
++  static inline bool validPower(int dbm) { return(dbm >= 0 && dbm <= 60 && (dbm % 10 == 0 || dbm % 10 == 3 || dbm % 10 == 7)); }
++
++  // Type 1 message from the 50 bits; false for anything else (compound
++  // callsigns and hashed ones are not decoded) or if it does not look right
++  static inline bool unpack(const uint8_t *bits, char *call, char *grid, int *dbm)
++  {
++    uint32_t a = 0, m = 0;
++    for(int i = 0 ; i < 28 ; i++) a = (a << 1) | bits[i];
++    for(int i = 0 ; i < 22 ; i++) m = (m << 1) | bits[28 + i];
++    if(a >= 262177560u) return(false);
++    uint32_t ng = m >> 7;
++    int p = (int)(m & 127) - 64;
++    if(ng >= 32400 || !validPower(p)) return(false);
++
++    char c[7];
++    uint32_t t = a;
++    for(int k = 5 ; k >= 3 ; k--) { int v = t % 27; t /= 27; c[k] = v == 26 ? ' ' : 'A' + v; }
++    int d = t % 10; t /= 10;
++    c[2] = '0' + d;
++    int v2 = t % 36; t /= 36;
++    c[1] = v2 < 10 ? '0' + v2 : 'A' + v2 - 10;
++    if(t > 36) return(false);
++    c[0] = t == 36 ? ' ' : t < 10 ? '0' + t : 'A' + t - 10;
++    c[6] = 0;
++    // Trim; letters only after the digit, spaces only at the end
++    int s = 0, e = 6;
++    if(c[0] == ' ') s = 1;
++    while(e > s && c[e - 1] == ' ') e--;
++    if(e - s < 3) return(false);
++    for(int k = 3 ; k < e ; k++) if(c[k] == ' ' || c[k] < 'A' || c[k] > 'Z') return(false);
++    if(s == 0 && c[1] == ' ') return(false);
++    memcpy(call, c + s, e - s); call[e - s] = 0;
++
++    uint32_t gg = ng;
++    int gd = gg % 10; gg /= 10;
++    int gb = gg % 18; gg /= 18;
++    int ga10 = 179 - (int)gg;               // 10 * a + c
++    if(ga10 < 0) return(false);
++    int ga = ga10 / 10, gc = ga10 % 10;
++    if(ga > 17) return(false);
++    grid[0] = 'A' + ga; grid[1] = 'A' + gb; grid[2] = '0' + gc; grid[3] = '0' + gd; grid[4] = 0;
++    *dbm = p;
++    return(true);
++  }
++
++  //
++  // Front end: audio at 6000 or 12000 Hz -> baseband at 375 Hz. The 1500 Hz
++  // centre of the WSPR band is mixed to 0 and a long windowed-sinc filter
++  // (passes +-110 Hz, stops from +-255 Hz) decimates by fs/375. Output m is
++  // centred on input sample m * D of the first sample fed after reset().
++  //
++  class FrontEnd
++  {
++  public:
++    static const int MAXD = 32;
++    static const int MAXL = 16 * MAXD + 1;          // Taps at D = 32
++    static const int HIST = 1024;                   // Power of two, >= MAXL
++
++    void init(int fs)
++    {
++      d = fs / FS;
++      if(d != 16 && d != 32) d = 16;
++      this->fs = fs;
++      len = 16 * d + 1;
++      half = len / 2;
++      // Blackman windowed sinc, cut-off 180 Hz
++      float fc = 180.0f / fs, sum = 0;
++      for(int k = 0 ; k < len ; k++)
++      {
++        float x = k - half;
++        float s = x == 0 ? 2 * fc : sinf(2 * (float)M_PI * fc * x) / ((float)M_PI * x);
++        float w = 0.42f - 0.5f * cosf(2 * (float)M_PI * k / (len - 1)) + 0.08f * cosf(4 * (float)M_PI * k / (len - 1));
++        h[k] = s * w;
++        sum += h[k];
++      }
++      for(int k = 0 ; k < len ; k++) h[k] /= sum;
++      // 1500 Hz is fs / 4 at 6 kHz and fs / 8 at 12 kHz
++      int period = fs / 1500;
++      for(int k = 0 ; k < period ; k++)
++      {
++        cs[k] = cosf(2 * (float)M_PI * k / period);
++        sn[k] = -sinf(2 * (float)M_PI * k / period);
++      }
++      reset();
++    }
++
++    void reset() { n = 0; nextOut = 0; memset(re, 0, sizeof(re)); memset(im, 0, sizeof(im)); }
++
++    // Returns the number of baseband samples written to out
++    int feed(const int16_t *in, int count, Cplx16 *out, int maxOut, float gain = 4.0f)
++    {
++      int produced = 0;
++      int period = fs / 1500;
++      for(int s = 0 ; s < count ; s++, n++)
++      {
++        int ph = n % period;
++        re[n & (HIST - 1)] = in[s] * cs[ph];
++        im[n & (HIST - 1)] = in[s] * sn[ph];
++        // Output m needs input up to m * d + half
++        while((int64_t)nextOut * d + half <= n)
++        {
++          if(produced >= maxOut) return(produced);
++          int64_t centre = (int64_t)nextOut * d;
++          float sr = 0, si = 0;
++          for(int k = 0 ; k < len ; k++)
++          {
++            int64_t idx = centre + k - half;
++            if(idx < 0) continue;
++            sr += h[k] * re[idx & (HIST - 1)];
++            si += h[k] * im[idx & (HIST - 1)];
++          }
++          sr *= gain; si *= gain;
++          out[produced].i = (int16_t)(sr > 32767 ? 32767 : sr < -32768 ? -32768 : sr);
++          out[produced].q = (int16_t)(si > 32767 ? 32767 : si < -32768 ? -32768 : si);
++          produced++;
++          nextOut++;
++        }
++      }
++      return(produced);
++    }
++
++    int decimation() const { return(d); }
++
++  private:
++    int d = 32, fs = 12000, len = 513, half = 256;
++    int64_t n = 0, nextOut = 0;
++    float h[MAXL];
++    float cs[8], sn[8];
++    float re[HIST], im[HIST];
++  };
++
++  //
++  // Decoder
++  //
++  struct Spot
++  {
++    char call[7];
++    char grid[5];
++    int8_t dbm;
++    int16_t snr;          // dB in 2500 Hz
++    float dt;             // s
++    float freq;           // Hz, audio, centre of the four tones
++    int8_t drift;         // Hz over the transmission
++  };
++
++  // Memory for one decode, in PSRAM on the radio
++  struct Work
++  {
++    static const int FR = 176;                // Frames per phase
++    static const int BINS = 145;              // Baseband bins -72 .. +72
++    static const int ND = 7;                  // Drifts -3 .. +3 Hz
++    static const int NS = 8;                  // Start positions per phase
++    static const int NB = 138;                // Tone 0 bins -68 .. +69
++    float pw[FR * BINS];
++    float met[4 * NS * NB * ND];
++  };
++
++  struct Cand { float score; int s0; int b; int drift; };
++
++  class Decoder
++  {
++  public:
++    Decoder() { fftInit(); }
++
++    // One window in bb (WIN samples), at most 16 messages. The window is
++    // changed: decoded signals are subtracted from it, and a second search
++    // then finds what they were hiding.
++    int decode(Cplx16 *bb, Work *work, Spot *out, int maxOut, int maxCand = 80, int fanoCycles = 60000, int passes = 2)
++    {
++      x = bb;
++      if(maxOut > MAXTRK) maxOut = MAXTRK;
++      int found = 0;
++      for(int pass = 0 ; pass < passes && found < maxOut ; pass++)
++      {
++        Cand cand[KEEP];
++        int nc = search(work, cand, maxCand);
++        int before = found;
++        for(int ci = 0 ; ci < nc && found < maxOut ; ci++)
++        {
++          if(yield) yield();
++          // One that sits on a signal already decoded is only its sidelobes
++          bool onDecoded = false;
++          if(pass == 0)
++            for(int k = 0 ; k < found ; k++)
++              if(fabsf(cand[ci].b * DF - (out[k].freq - 1500.0f - 1.5f * DF)) < 4.0f) onDecoded = true;
++          if(onDecoded) continue;
++          Spot sp;
++          Track tk;
++          if(!tryCandidate(cand[ci], sp, fanoCycles, &tk)) continue;
++          bool dup = false;
++          for(int k = 0 ; k < found ; k++)
++            if(!strcmp(out[k].call, sp.call) && !strcmp(out[k].grid, sp.grid) && fabsf(out[k].freq - sp.freq) < 4.0f)
++            {
++              dup = true;
++              if(sp.snr > out[k].snr) out[k] = sp;
++            }
++          if(!dup) { out[found] = sp; trk[found] = tk; found++; }
++        }
++        if(found == before) break;
++        for(int k = before ; k < found ; k++) subtract(trk[k]);
++      }
++      return(found);
++    }
++
++  private:
++    static const int KEEP = 96;
++    static const int MAXTRK = 16;
++    struct Track { int s0; float f0, dr; uint8_t tones[NSYM]; };
++    Track trk[MAXTRK];
++
++    // Coarse search of one window: candidates, strongest first
++    int search(Work *w, Cand *cand, int maxCand)
++    {
++      int nc = 0;
++      float sum = 0, sum2 = 0;
++      int cnt = 0;
++      // Sync correlation over time, frequency and drift
++      const int hop = 64;
++      // Noise level of every bin: its median over the window. A steady strong
++      // tone (a carrier in the band) is then 1 in all frames instead of
++      // swamping the sync correlation with its small fluctuations.
++      for(int j = 0 ; j < Work::FR ; j++)
++      {
++        int s = j * SYM;
++        float *row = w->pw + j * Work::BINS;
++        if(s + SYM > WIN) { for(int k = 0 ; k < Work::BINS ; k++) row[k] = 0; continue; }
++        spectrum(s, row);
++      }
++      int nfr = 0;
++      while(nfr < Work::FR && nfr * SYM + SYM <= WIN) nfr++;
++      for(int k = 0 ; k < Work::BINS ; k++)
++      {
++        float col[Work::FR];
++        for(int j = 0 ; j < nfr ; j++) col[j] = w->pw[j * Work::BINS + k];
++        nz[k] = nth(col, nfr, nfr / 2);
++        if(nz[k] < 1e-3f) nz[k] = 1e-3f;
++      }
++      for(int phase = 0 ; phase < 4 ; phase++)
++      {
++        int off = phase * hop;
++        for(int j = 0 ; j < Work::FR ; j++)
++        {
++          int s = off + j * SYM;
++          float *row = w->pw + j * Work::BINS;
++          if(s + SYM > WIN) { for(int k = 0 ; k < Work::BINS ; k++) row[k] = 0; continue; }
++          spectrum(s, row);
++          for(int k = 0 ; k < Work::BINS ; k++) row[k] /= nz[k];
++        }
++        for(int m = 0 ; m < Work::NS ; m++)
++          for(int bi = 0 ; bi < Work::NB ; bi++)
++            for(int di = 0 ; di < Work::ND ; di++)
++            {
++              float v = syncMetric(w, m, bi - 68, di - 3);
++              w->met[((phase * Work::NS + m) * Work::NB + bi) * Work::ND + di] = v;
++              sum += v; sum2 += v * v; cnt++;
++            }
++      }
++      // Robust spread: a strong station must not hide the weak ones, so the
++      // threshold comes from the median and the median absolute deviation of
++      // a third of the values (kept in the spectrum memory, now free)
++      (void)sum; (void)sum2;
++      int ns = 0;
++      for(int i = 0 ; i < 4 * Work::NS * Work::NB * Work::ND && ns < Work::FR * Work::BINS ; i += 3) w->pw[ns++] = w->met[i];
++      float mean = nth(w->pw, ns, ns / 2);
++      for(int i = 0 ; i < ns ; i++) w->pw[i] = fabsf(w->pw[i] - mean);
++      float sd = 1.4826f * nth(w->pw, ns, ns / 2);
++      if(sd <= 0) return(0);
++      // Peaks: best drift of each (start, bin), then local maxima
++      for(int phase = 0 ; phase < 4 ; phase++)
++        for(int m = 0 ; m < Work::NS ; m++)
++          for(int bi = 0 ; bi < Work::NB ; bi++)
++          {
++            int bestd = 0; float best = -1e30f;
++            for(int di = 0 ; di < Work::ND ; di++)
++            {
++              float v = w->met[((phase * Work::NS + m) * Work::NB + bi) * Work::ND + di];
++              if(v > best) { best = v; bestd = di; }
++            }
++            float z = (best - mean) / sd;
++            if(z < 4.0f) continue;
++            int s0 = phase * hop + m * SYM;
++            if(s0 > 2100) continue;
++            addCand(cand, &nc, KEEP, z, s0, bi - 68, bestd - 3);
++          }
++      // Strongest first
++      for(int i = 1 ; i < nc ; i++)
++      {
++        Cand t = cand[i];
++        int j = i - 1;
++        while(j >= 0 && cand[j].score < t.score) { cand[j + 1] = cand[j]; j--; }
++        cand[j + 1] = t;
++      }
++      if(nc > maxCand) nc = maxCand;
++
++      return(nc);
++    }
++
++    // Takes a decoded signal out of the window: per symbol, the complex
++    // amplitude of the tone that was sent, and that tone's waveform removed
++    void subtract(const Track &t)
++    {
++      float c = t.dr / (SPAN / (float)FS);
++      float w0 = 2 * (float)M_PI * (t.f0 - 0.5f * t.dr) / FS;
++      float dw = 2 * (float)M_PI * c / ((float)FS * FS);
++      float zr = 1, zi = 0, wr = cosf(w0), wi = -sinf(w0), ur = cosf(dw), ui = -sinf(dw);
++      for(int i = 0 ; i < NSYM ; i++)
++      {
++        int k = t.tones[i];
++        int base = t.s0 + i * SYM;
++        // The rotator for this symbol, kept to run through it twice
++        float szr = zr, szi = zi, swr = wr, swi = wi;
++        float gr = 0, gi = 0;
++        for(int n = 0 ; n < SYM ; n++)
++        {
++          int idx = base + n;
++          if(idx >= 0 && idx < WIN)
++          {
++            float xr = x[idx].i, xi = x[idx].q;
++            float yr = xr * zr - xi * zi, yi = xr * zi + xi * zr;         // Mixed to baseband
++            // times exp(-j 2 pi k n / SYM)
++            gr += yr * tc[k][n] + yi * ts[k][n];
++            gi += yi * tc[k][n] - yr * ts[k][n];
++          }
++          float nr = zr * wr - zi * wi, ni = zr * wi + zi * wr; zr = nr; zi = ni;
++          float nwr = wr * ur - wi * ui, nwi = wr * ui + wi * ur; wr = nwr; wi = nwi;
++        }
++        gr /= SYM; gi /= SYM;
++        zr = szr; zi = szi; wr = swr; wi = swi;
++        for(int n = 0 ; n < SYM ; n++)
++        {
++          int idx = base + n;
++          if(idx >= 0 && idx < WIN)
++          {
++            // Model: g * exp(+j theta) * exp(+j 2 pi k n / SYM); exp(+j theta) = conj(z)
++            float er = gr * tc[k][n] - gi * ts[k][n], ei = gr * ts[k][n] + gi * tc[k][n];
++            float mr = er * zr + ei * zi, mi = ei * zr - er * zi;
++            float vr = x[idx].i - mr, vi = x[idx].q - mi;
++            x[idx].i = (int16_t)(vr > 32767 ? 32767 : vr < -32768 ? -32768 : vr);
++            x[idx].q = (int16_t)(vi > 32767 ? 32767 : vi < -32768 ? -32768 : vi);
++          }
++          float nr = zr * wr - zi * wi, ni = zr * wi + zi * wr; zr = nr; zi = ni;
++          float nwr = wr * ur - wi * ui, nwi = wr * ui + wi * ur; wr = nwr; wi = nwi;
++        }
++        float mz = 1.0f / sqrtf(zr * zr + zi * zi); zr *= mz; zi *= mz;
++        float mw = 1.0f / sqrtf(wr * wr + wi * wi); wr *= mw; wi *= mw;
++      }
++    }
++
++    // k-th smallest of a[0..n) (quickselect; reorders a)
++    static float nth(float *a, int n, int k)
++    {
++      int lo = 0, hi = n - 1;
++      while(lo < hi)
++      {
++        float pv = a[(lo + hi) / 2];
++        int i = lo, j = hi;
++        while(i <= j)
++        {
++          while(a[i] < pv) i++;
++          while(a[j] > pv) j--;
++          if(i <= j) { float t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
++        }
++        if(k <= j) hi = j; else if(k >= i) lo = i; else break;
++      }
++      return(a[k]);
++    }
++
++    Cplx16 *x = nullptr;
++  public:
++    // Power of baseband bins -72..+72 of 256 samples at s (Hann window), for a waterfall
++    void powerRow(const Cplx16 *src, int s, float *row) { Cplx16 *keep = x; x = const_cast<Cplx16 *>(src); spectrum(s, row); x = keep; }
++    long trials = 0, fanoRuns = 0;
++    void (*yield)() = nullptr;            // Called between candidates (the radio lets other tasks run)
++    int fineRounds = 1;                   // Hill climbs per candidate (each is 18 trials)
++  private:
++    float nz[Work::BINS];                 // Median power of each coarse bin (Hann window)
++    float tw_c[SYM], tw_s[SYM];
++    int rev[SYM];
++    float tc[4][SYM], ts[4][SYM];         // cos and sin of 2 pi k n / SYM for the four tones
++    float pb[NSYM][4];                    // Tone powers of the candidate being tried
++    int mt[2][256];                       // Fano branch metrics
++    bool ready = false;
++
++    void fftInit()
++    {
++      if(ready) return;
++      for(int k = 0 ; k < SYM ; k++) { tw_c[k] = cosf(2 * (float)M_PI * k / SYM); tw_s[k] = -sinf(2 * (float)M_PI * k / SYM); }
++      for(int i = 0 ; i < SYM ; i++) rev[i] = bitrev8(i);
++      for(int k = 0 ; k < 4 ; k++)
++        for(int n = 0 ; n < SYM ; n++) { tc[k][n] = cosf(2 * (float)M_PI * k * n / SYM); ts[k][n] = sinf(2 * (float)M_PI * k * n / SYM); }
++      for(int b = 0 ; b < 2 ; b++) for(int y = 0 ; y < 256 ; y++) mt[b][y] = metric(b, y);
++      ready = true;
++    }
++
++    // 256 point FFT of x[s .. s+255] (a Hann window keeps strong signals from
++    // spreading), power for baseband bins -72 .. +72 into row
++    void spectrum(int s, float *row)
++    {
++      float re[SYM], im[SYM];
++      for(int i = 0 ; i < SYM ; i++)
++      {
++        float wv = 0.5f - 0.5f * tw_c[i];                      // Hann
++        re[rev[i]] = x[s + i].i * wv;
++        im[rev[i]] = x[s + i].q * wv;
++      }
++      for(int len = 2 ; len <= SYM ; len <<= 1)
++      {
++        int step = SYM / len;
++        for(int i = 0 ; i < SYM ; i += len)
++          for(int k = 0 ; k < len / 2 ; k++)
++          {
++            float wr = tw_c[k * step], wi = tw_s[k * step];
++            int a = i + k, b = a + len / 2;
++            float tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
++            re[b] = re[a] - tr; im[b] = im[a] - ti;
++            re[a] += tr; im[a] += ti;
++          }
++      }
++      for(int k = -72 ; k <= 72 ; k++)
++      {
++        int bin = (k + SYM) % SYM;
++        row[k + 72] = re[bin] * re[bin] + im[bin] * im[bin];
++      }
++    }
++
++    // Sync correlation of the frames of start position m at tone-0 bin b with
++    // a drift of dr Hz over the transmission
++    float syncMetric(const Work *w, int m, int b, int dr)
++    {
++      float acc = 0;
++      for(int i = 0 ; i < NSYM ; i++)
++      {
++        int shift = (int)lroundf(dr * ((i - 80.5f) / 161.0f) / DF);
++        int k = b + shift + 72;
++        if(k < 0 || k + 3 >= Work::BINS) return(0);
++        const float *r = w->pw + (m + i) * Work::BINS + k;
++        float d = (r[1] + r[3]) - (r[0] + r[2]);
++        acc += SW.w[i] * d;
++      }
++      return(acc);
++    }
++
++    static void addCand(Cand *c, int *n, int cap, float z, int s0, int b, int dr)
++    {
++      // Neighbours of a better candidate are the same signal
++      for(int i = 0 ; i < *n ; i++)
++        if(abs(c[i].b - b) <= 1 && abs(c[i].s0 - s0) <= 160)
++        {
++          if(z > c[i].score) { c[i].score = z; c[i].s0 = s0; c[i].b = b; c[i].drift = dr; }
++          return;
++        }
++      if(*n < cap) { c[*n] = { z, s0, b, dr }; (*n)++; return; }
++      int worst = 0;
++      for(int i = 1 ; i < *n ; i++) if(c[i].score < c[worst].score) worst = i;
++      if(z > c[worst].score) c[worst] = { z, s0, b, dr };
++    }
++
++    // Powers of the four tones of every symbol for a start sample, tone-0
++    // frequency (Hz from the centre) and drift (Hz over the transmission),
++    // mixing with a chirp so that tone 0 sits at 0 Hz
++    void tonePowers(int s0, float f0, float drift, float p[NSYM][4])
++    {
++#ifdef WSPR_COUNT
++      trials++;
++#endif
++      // phase(n) = -2 pi (f0 t + 0.5 c t^2), t = n / FS from the start of the
++      // transmission, c = drift / 110.6 s; a second-order rotator
++      float c = drift / (SPAN / (float)FS);
++      float w0 = 2 * (float)M_PI * (f0 - 0.5f * drift) / FS;      // Frequency at the start: tone 0 at f0 half way
++      float dw = 2 * (float)M_PI * c / ((float)FS * FS);
++      float zr = 1, zi = 0;                                       // Rotator
++      float wr = cosf(w0), wi = -sinf(w0);                        // Per sample step
++      float ur = cosf(dw), ui = -sinf(dw);                        // Change of the step
++      for(int i = 0 ; i < NSYM ; i++)
++      {
++        float a0r = 0, a0i = 0, a1r = 0, a1i = 0, a2r = 0, a2i = 0, a3r = 0, a3i = 0;
++        int base = s0 + i * SYM;
++        for(int n = 0 ; n < SYM ; n++)
++        {
++          float xr = 0, xi = 0;
++          int idx = base + n;
++          if(idx >= 0 && idx < WIN) { xr = x[idx].i; xi = x[idx].q; }
++          float yr = xr * zr - xi * zi, yi = xr * zi + xi * zr;
++          a0r += yr; a0i += yi;
++          a1r += yr * tc[1][n] + yi * ts[1][n]; a1i += yi * tc[1][n] - yr * ts[1][n];
++          a2r += yr * tc[2][n] + yi * ts[2][n]; a2i += yi * tc[2][n] - yr * ts[2][n];
++          a3r += yr * tc[3][n] + yi * ts[3][n]; a3i += yi * tc[3][n] - yr * ts[3][n];
++          // Advance the rotator
++          float nr = zr * wr - zi * wi, ni = zr * wi + zi * wr;
++          zr = nr; zi = ni;
++          float nwr = wr * ur - wi * ui, nwi = wr * ui + wi * ur;
++          wr = nwr; wi = nwi;
++        }
++        // Keep the rotators on the unit circle
++        float mz = 1.0f / sqrtf(zr * zr + zi * zi); zr *= mz; zi *= mz;
++        float mw = 1.0f / sqrtf(wr * wr + wi * wi); wr *= mw; wi *= mw;
++        p[i][0] = a0r * a0r + a0i * a0i;
++        p[i][1] = a1r * a1r + a1i * a1i;
++        p[i][2] = a2r * a2r + a2i * a2i;
++        p[i][3] = a3r * a3r + a3i * a3i;
++      }
++    }
++
++    static float syncScore(float p[NSYM][4])
++    {
++      float acc = 0;
++      for(int i = 0 ; i < NSYM ; i++)
++      {
++        float d = (p[i][1] + p[i][3]) - (p[i][0] + p[i][2]);
++        acc += SW.w[i] * d;
++      }
++      return(acc);
++    }
++
++    bool tryCandidate(const Cand &cd, Spot &sp, int fanoCycles, Track *tk)
++    {
++      float (*p)[4] = pb;
++      int s0 = cd.s0;
++      float f0 = cd.b * DF;
++      float dr = (float)cd.drift;
++      tonePowers(s0, f0, dr, p);
++      float best = syncScore(p);
++
++      // Hill climb: start, frequency, drift
++      static const int   dss[] = { -32, 32, -16, 16, -8, 8, -4, 4 };
++      static const float dfs[] = { -0.5f, 0.5f, -0.25f, 0.25f, -0.12f, 0.12f };
++      static const float dds[] = { -1.0f, 1.0f, -0.5f, 0.5f };
++      for(int round = 0 ; round < fineRounds ; round++)
++      {
++        for(int k = 0 ; k < 8 ; k++)
++        {
++          tonePowers(s0 + dss[k], f0, dr, p);
++          float v = syncScore(p);
++          if(v > best) { best = v; s0 += dss[k]; }
++        }
++        for(int k = 0 ; k < 6 ; k++)
++        {
++          tonePowers(s0, f0 + dfs[k], dr, p);
++          float v = syncScore(p);
++          if(v > best) { best = v; f0 += dfs[k]; }
++        }
++        for(int k = 0 ; k < 4 ; k++)
++        {
++          tonePowers(s0, f0, dr + dds[k], p);
++          float v = syncScore(p);
++          if(v > best) { best = v; dr += dds[k]; }
++        }
++      }
++      tonePowers(s0, f0, dr, p);
++
++      // Soft decisions for the data bit of each symbol: amplitude of the
++      // tone it would be if the bit were 1 minus the one if 0
++      float soft[NSYM], mean = 0, var = 0;
++      for(int i = 0 ; i < NSYM ; i++)
++      {
++        int t0 = SYNC[i], t1 = SYNC[i] + 2;
++        soft[i] = sqrtf(p[i][t1]) - sqrtf(p[i][t0]);
++        mean += fabsf(soft[i]);
++      }
++      mean /= NSYM;
++      if(mean <= 0) return(false);
++      for(int i = 0 ; i < NSYM ; i++) { float v = soft[i] / mean; var += v * v; }
++      float scale = 36.0f / sqrtf(var / NSYM);        // About 1 sigma -> +-36 of +-127
++      // De-interleave into the order the encoder made the bits
++      uint8_t sym[NSYM];
++      int pidx = 0;
++      for(int i = 0 ; i < 256 ; i++)
++      {
++        int j = bitrev8(i);
++        if(j < NSYM)
++        {
++          float v = soft[j] / mean * scale + 128.0f;
++          sym[pidx++] = (uint8_t)(v < 1 ? 1 : v > 255 ? 255 : v);
++        }
++      }
++
++      uint8_t bits[NBITS];
++#ifdef WSPR_COUNT
++      fanoRuns++;
++#endif
++      bool fok = fano(sym, bits, fanoCycles);
++#ifdef WSPR_DEBUG
++      printf("   cand z %.1f s0 %d b %d dr %d -> s0 %d f0 %.2f dr %.1f sync %.3g fano %d\n", cd.score, cd.s0, cd.b, cd.drift, s0, f0, dr, best, fok);
++#endif
++      if(!fok) return(false);
++      char call[7], grid[5];
++      int dbm;
++      if(!unpack(bits, call, grid, &dbm)) return(false);
++
++      // SNR from the tones the message says were sent
++      uint8_t tones[NSYM];
++      encode(bits, tones);
++      float sig = 0;
++      for(int i = 0 ; i < NSYM ; i++) sig += p[i][tones[i]];
++      sig /= NSYM;
++      // Noise: the median levels of bins just outside the signal (inside it,
++      // a strong signal leaks into its own bins); the lower side of the two,
++      // so that a neighbouring station does not count as noise. Taken as the
++      // mean power of an unwindowed 256 point DFT.
++      int lo = (int)floorf((f0 - fabsf(dr) * 0.5f) / DF) + 72, hi = (int)ceilf((f0 + 3 * DF + fabsf(dr) * 0.5f) / DF) + 72;
++      float sideL = 0, sideR = 0; int nL = 0, nR = 0;
++      for(int k = lo - 6 ; k <= lo - 3 ; k++) if(k >= 0 && k < Work::BINS) { sideL += nz[k]; nL++; }
++      for(int k = hi + 3 ; k <= hi + 6 ; k++) if(k >= 0 && k < Work::BINS) { sideR += nz[k]; nR++; }
++      float noise = 1.0f;
++      if(nL && nR) noise = fminf(sideL / nL, sideR / nR);
++      else if(nL) noise = sideL / nL;
++      else if(nR) noise = sideR / nR;
++      noise *= (256.0f / 96.0f) / 0.6931f;               // Hann -> unwindowed, median -> mean
++      float ratio = (sig - noise) / noise;
++      float snr = ratio > 0.001f ? 10 * log10f(ratio) - 32.3f : -33.0f;
++
++      tk->s0 = s0; tk->f0 = f0; tk->dr = dr; memcpy(tk->tones, tones, NSYM);
++      strcpy(sp.call, call); strcpy(sp.grid, grid);
++      sp.dbm = (int8_t)dbm;
++      sp.snr = (int16_t)lroundf(snr);
++      sp.dt = (s0 - NOMINAL) / (float)FS;
++      sp.freq = 1500.0f + f0 + 1.5f * DF;
++      sp.drift = (int8_t)lroundf(dr);
++      return(true);
++    }
++
++    //
++    // Fano sequential decoder for the K = 32, rate 1/2 code. sym: 162 soft
++    // values 1..255 (128 = unknown, high = the coded bit is 1), in encoder
++    // order. Returns the 81 decoded bits.
++    //
++    static int metric(int bit, int y)
++    {
++      // log2 of p(y | bit) / p(y) minus the rate, for a logistic likelihood
++      float l = (y - 128) * (1.0f / 24.0f);               // Log likelihood ratio, about
++      float pr = 1.0f / (1.0f + expf(bit ? -l : l));       // p(bit | y) with equal priors
++      return((int)lroundf(10.0f * (log2f(2.0f * pr) - 0.5f)));
++    }
++
++    struct Node { uint32_t reg; int gamma; int m[2]; int bitOf[2]; int i; };
++    Node nodeBuf[NBITS + 1];
++
++    bool fano(const uint8_t *sym, uint8_t *data, int maxCycles)
++    {
++      Node *nodes = nodeBuf;
++      const int delta = 17;
++
++      auto setup = [&](int d)
++      {
++        Node &n = nodes[d];
++        int nb = d < 50 ? 2 : 1;                            // The tail is zeros
++        int mm[2];
++        for(int b = 0 ; b < nb ; b++)
++        {
++          uint32_t r = (n.reg << 1) | b;
++          mm[b] = mt[parity32(r & POLY1)][sym[2 * d]] + mt[parity32(r & POLY2)][sym[2 * d + 1]];
++        }
++        if(nb == 1) { n.m[0] = mm[0]; n.bitOf[0] = 0; n.m[1] = -1000000; n.bitOf[1] = 0; }
++        else if(mm[0] >= mm[1]) { n.m[0] = mm[0]; n.bitOf[0] = 0; n.m[1] = mm[1]; n.bitOf[1] = 1; }
++        else { n.m[0] = mm[1]; n.bitOf[0] = 1; n.m[1] = mm[0]; n.bitOf[1] = 0; }
++        n.i = 0;
++      };
++
++      int d = 0, t = 0;
++      nodes[0].reg = 0; nodes[0].gamma = 0;
++      setup(0);
++      for(int cycles = 0 ; cycles < maxCycles ; cycles++)
++      {
++        Node &n = nodes[d];
++        int ng = n.gamma + n.m[n.i];
++        if(ng >= t)
++        {
++          if(n.gamma < t + delta) while(ng >= t + delta) t += delta;     // Tighten on a first visit
++          nodes[d + 1].gamma = ng;
++          nodes[d + 1].reg = (n.reg << 1) | n.bitOf[n.i];
++          d++;
++          if(d == NBITS)
++          {
++            for(int k = 0 ; k < NBITS ; k++) data[k] = nodes[k + 1].reg & 1;
++            return(true);
++          }
++          setup(d);
++          continue;
++        }
++        // Look backward
++        for(;;)
++        {
++          if(d == 0 || nodes[d - 1].gamma < t)
++          {
++            t -= delta;
++            if(nodes[d].i != 0) nodes[d].i = 0;
++            break;
++          }
++          d--;
++          if(nodes[d].i == 0 && nodes[d].m[1] > -1000000) { nodes[d].i = 1; break; }
++        }
++      }
++      return(false);
++    }
++  };
++}
++
++#endif // WSPRRX_H
+diff --git a/ats-mini/ats-mini.ino b/ats-mini/ats-mini.ino
+index 2c52886..c2581df 100644
+--- a/ats-mini/ats-mini.ino
++++ b/ats-mini/ats-mini.ino
+@@ -31,6 +31,8 @@
+ #include "DigiPage.h"
+ #include "BandView.h"
+ #include "Locator.h"
++#include "PskReporter.h"
++#include "WsprNet.h"
+ #include "OnAir.h"
+ #include <stdlib.h>
+ #include <time.h>
+@@ -1190,7 +1192,7 @@ void loop()
+   // Disable commands control
+   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
+   {
+-    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY && currentCmd != CMD_CWDEC && currentCmd != CMD_FT8 && currentCmd != CMD_WIFISETUP && currentCmd != CMD_UPDNOTICE && currentCmd != CMD_FREQPAD && currentCmd != CMD_DIGI && currentCmd != CMD_BANDVIEW && currentCmd != CMD_WIZARD && currentCmd != CMD_PROPAG && currentCmd != CMD_LOCATOR && currentCmd != CMD_ONAIR)
++    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY && currentCmd != CMD_CWDEC && currentCmd != CMD_FT8 && currentCmd != CMD_WIFISETUP && currentCmd != CMD_UPDNOTICE && currentCmd != CMD_FREQPAD && currentCmd != CMD_DIGI && currentCmd != CMD_BANDVIEW && currentCmd != CMD_WIZARD && currentCmd != CMD_PROPAG && currentCmd != CMD_LOCATOR && currentCmd != CMD_CALLSIGN && currentCmd != CMD_ONAIR)
+     {
+       tileReturnCancel();
+       currentCmd = CMD_NONE;
+@@ -1246,6 +1248,8 @@ void loop()
+   needRedraw |= bandViewTick();    // RESONIK R5: Band View sweeps
+   needRedraw |= propagationTick(); // RESONIK R6: propagation page updates
+   needRedraw |= locatorTick();     // RESONIK R6: locator set from Web Control
++  needRedraw |= pskTick();         // RESONIK R10: PSK Reporter send result
++  needRedraw |= wsprNetTick();     // RESONIK R11: WSPRnet send result
+   needRedraw |= wifiPopupTick();   // RESONIK R6: Wi-Fi connected box
+   needRedraw |= onAirTick();       // RESONIK R6: On Air list, every minute
+   needRedraw |= wizardTick();      // RESONIK R5: setup wizard at first start
+diff --git a/changelog/+psk-reporter.added.md b/changelog/+psk-reporter.added.md
+new file mode 100644
+index 0000000..ca20956
+--- /dev/null
++++ b/changelog/+psk-reporter.added.md
+@@ -0,0 +1 @@
++FT8/FT4 page: send the stations heard to PSK Reporter (Menu → Ham & SWL → PSK Report, with your Callsign and Locator set). At exit sends when the page is closed and Wi-Fi is back; Live pauses decoding for a few slots about every ten minutes, brings Wi-Fi up, sends the spots and carries on.
+diff --git a/changelog/+wspr.added.md b/changelog/+wspr.added.md
+new file mode 100644
+index 0000000..381bbd6
+--- /dev/null
++++ b/changelog/+wspr.added.md
+@@ -0,0 +1 @@
++New WSPR page (Menu → Ham & SWL → WSPR): two minute windows on the nine WSPR channels (1.8 to 28 MHz) are decoded by a new decoder, with a 1400 to 1600 Hz waterfall. Spots can be sent to wsprnet.org (Menu → Ham & SWL → WSPRnet: At exit, or Live, which gives up one window in five for Wi-Fi when spots are waiting). Needs the clock set. The FT8 page keeps to the FT8, FT4 and FT2 channels.
